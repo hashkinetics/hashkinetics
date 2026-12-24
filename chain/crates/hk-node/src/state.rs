@@ -109,6 +109,77 @@ pub(crate) fn set_verifier_init_ms(ms: u64) {
     let _ = VERIFIER_INIT_MS.set(ms);
 }
 
+/// v0.19.14: the pool-proof checks of block application that panicked since this process
+/// started. Each is counted once, when its first run panics, and is then run once more
+/// (`GuardedProofVerifier`). Published as `hk_chainInfo.process.proof_check_panics`; 0 on a
+/// node that met none.
+static PROOF_CHECK_PANICS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// v0.19.14: the count of pool-proof checks of block application that panicked.
+pub(crate) fn proof_check_panics() -> u64 {
+    PROOF_CHECK_PANICS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// v0.19.14: the proof verifier the chain applies blocks by (`HkApp::new` gives it to the
+/// chain; the replay of stored blocks at start applies through the same one). It answers
+/// what the inner verifier answers. A check that panics is counted and run once more. When
+/// the second run answers, that answer stands. When it panics again, the proof counts as one
+/// that does not verify: the state machine refuses that transaction with the receipt of an
+/// invalid proof, gives its fee back and applies the rest of the block. A panic that follows
+/// from the proof's bytes comes again on the second run and on every node, so every node
+/// that runs this code refuses the same transaction; a panic whose cause lies in this node
+/// alone is answered by the second run. The panic ends inside this call, so it never unwinds
+/// through the chain lock or the task that commits (chain/Cargo.toml sets no
+/// `panic = "abort"`). The same inner verifier is asked for the second run and for the
+/// proofs that follow.
+struct GuardedProofVerifier {
+    inner: Arc<dyn hk_state::pool::ProofVerifier>,
+}
+
+impl GuardedProofVerifier {
+    /// The answer of `check`. When `check` panics, one more is on the counter and `check` is
+    /// run once more: its answer stands (one warn line says so), and `false` is answered
+    /// only when it panics again.
+    /// `AssertUnwindSafe`: `check` holds shared references only (the inner verifier, the
+    /// proof bytes, the expected public values) and nothing of the chain's state, so an
+    /// unwind leaves no value half-written.
+    fn verdict(check: impl Fn() -> bool) -> bool {
+        let run = || std::panic::catch_unwind(std::panic::AssertUnwindSafe(&check));
+        match run() {
+            Ok(answer) => answer,
+            Err(_) => {
+                PROOF_CHECK_PANICS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                match run() {
+                    Ok(answer) => {
+                        warn!(
+                            answer,
+                            "the check of a pool proof panicked and, run once more, gave an answer: that answer stands"
+                        );
+                        answer
+                    }
+                    Err(_) => false,
+                }
+            }
+        }
+    }
+}
+
+impl hk_state::pool::ProofVerifier for GuardedProofVerifier {
+    fn verify_spend(&self, proof: &[u8], expected: &hk_spend_circuit::SpendPublic) -> bool {
+        Self::verdict(|| self.inner.verify_spend(proof, expected))
+    }
+    fn verify_mint(&self, proof: &[u8], expected: &hk_spend_circuit::MintPublic) -> bool {
+        Self::verdict(|| self.inner.verify_mint(proof, expected))
+    }
+}
+
+/// v0.19.14: `inner` behind the guard (`GuardedProofVerifier`).
+pub(crate) fn guarded_proof_verifier(
+    inner: Arc<dyn hk_state::pool::ProofVerifier>,
+) -> Arc<dyn hk_state::pool::ProofVerifier> {
+    Arc::new(GuardedProofVerifier { inner })
+}
+
 /// This process's resident set in bytes — Linux (`/proc/self/statm`, field 2 in pages) and,
 /// since v0.19.4, macOS (`proc_pidinfo(PROC_PIDTASKINFO).pti_resident_size` — the first
 /// native macOS/arm64 seat reported `null` here); None where the kernel does not say.
@@ -242,6 +313,10 @@ pub struct SharedHandles {
     pub pending_set_changes: Arc<Mutex<Vec<SetChangeCert>>>,
     /// R4: (epoch, remaining-leaves) of this node's live consensus signer.
     pub signer_gauge: Arc<Mutex<(u64, u64)>>,
+    /// v0.19.14: this seat's sign record, the one the engine's provider asks. The RPC reads
+    /// from it whether the seat is silenced (`hk_chainInfo.signer.silenced`) and changes
+    /// nothing in it.
+    pub sign_record: hk_consensus::SignRecord,
     /// v0.11.2 search: NODE-LOCAL indexes (never in C(Σ) — anyone rebuilds them by
     /// replaying the chain). txid → (height, index-in-block).
     pub tx_index: Arc<Mutex<std::collections::HashMap<[u8; 32], (u64, u32)>>>,
@@ -774,6 +849,8 @@ pub(crate) fn judge_kept_value(
 /// one the caller builds a value anew. A value built anew on the same parent from the same
 /// pool has the same bytes and the same id, and is then proposed again under that id: this
 /// lookup keeps the stored copy from being served, and what the build gives is the build's.
+/// v0.19.14: after a commit that failed, a value built anew is not signed as a proposal (the
+/// height is closed in the sign record).
 pub(crate) fn own_value_for_round<'a>(
     undecided: &'a BTreeMap<(u64, i64), Vec<ProposedValue<HkContext>>>,
     refused: &RefusedValueIds,
@@ -808,6 +885,239 @@ pub(crate) fn values_for_round(
 pub(crate) const RESTART_WAIT_STEP: std::time::Duration = std::time::Duration::from_millis(250);
 /// ... and never longer than this.
 pub(crate) const RESTART_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// v0.19.14: what the write of a decided block to the block log means for this node's
+/// signing. A seat whose block could not be written is silenced (`SignRecord::silence`): it
+/// signs nothing until a block is written again, so its votes do not help to decide blocks
+/// it cannot keep. It stays up meanwhile: it follows the chain, relays to its peers and
+/// answers its RPC. A node that holds no seat is left as it is (it signs nothing anyway).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AfterBlockWrite {
+    /// The block is written: a silence set by an earlier failed write ends.
+    LiftSilence,
+    /// The block is not written and this node holds a seat: it is silenced.
+    Silence,
+    /// The block is not written and this node holds no seat.
+    Nothing,
+}
+
+pub(crate) fn after_block_write(written: bool, seated: bool) -> AfterBlockWrite {
+    match (written, seated) {
+        (true, _) => AfterBlockWrite::LiftSilence,
+        (false, true) => AfterBlockWrite::Silence,
+        (false, false) => AfterBlockWrite::Nothing,
+    }
+}
+
+/// v0.19.14: how often a node's silenced seat tries again to write the block it could not
+/// write, in milliseconds (5 s).
+pub(crate) const BLOCK_WRITE_RETRY_NODE_MS: u64 = 5_000;
+
+/// v0.19.14: how often a silenced seat tries again to write the block it could not write
+/// (`BLOCK_WRITE_RETRY_NODE_MS`; 25 ms in this crate's tests).
+pub(crate) const BLOCK_WRITE_RETRY_EVERY: std::time::Duration =
+    std::time::Duration::from_millis(if cfg!(test) { 25 } else { BLOCK_WRITE_RETRY_NODE_MS });
+
+/// v0.19.14: the status this process ends with when it has to be started again to sign what
+/// it withheld (`AfterRetryWrite::EndProcess`). The engine ends the process with the same
+/// status when one of its actors has failed. A node that ends with it is to be started
+/// again; a service unit that restarts the node on every exit does that by itself.
+pub(crate) const EXIT_TO_BE_STARTED_AGAIN: i32 = 70;
+
+/// v0.19.14: how a node ends its process with a status. `HkApp::new` sets
+/// `std::process::exit`; a test puts a recorder in its place (`HkApp::set_end_process`).
+pub(crate) type EndProcess = Arc<dyn Fn(i32) + Send + Sync>;
+
+/// v0.19.14: what follows when the retry has written the block that could not be written
+/// (`retry_until_written`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AfterRetryWrite {
+    /// The record was no longer silenced: a later block was written and `commit` lifted the
+    /// silence. The chain was moving, so the votes this seat withheld belong to heights
+    /// that are decided. Nothing follows.
+    Nothing,
+    /// The retry lifted the silence and the seat was asked for no signature while it
+    /// lasted: it signs again from here.
+    SignsAgain,
+    /// The retry lifted the silence and the seat withheld signatures while it lasted. The
+    /// engine asks for a vote once and does not ask again while the process runs, so the
+    /// height may be waiting for votes this seat has not cast. The process ends
+    /// (`EXIT_TO_BE_STARTED_AGAIN`); started again, the node rebuilds the height from its
+    /// log, is asked for those votes again and signs them: their places in the sign record
+    /// were never taken.
+    EndProcess,
+}
+
+pub(crate) fn after_retry_write(lifted: hk_consensus::sign_record::Lifted) -> AfterRetryWrite {
+    use hk_consensus::sign_record::Lifted;
+    match lifted {
+        Lifted::NotSilenced => AfterRetryWrite::Nothing,
+        Lifted::NothingRefused => AfterRetryWrite::SignsAgain,
+        Lifted::Refused => AfterRetryWrite::EndProcess,
+    }
+}
+
+/// v0.19.14: the retry has written its block: who lifts the silence? Answers true as soon as
+/// the record is no longer silenced: a later block was written and `commit` lifted the
+/// silence, so the retry has nothing to lift. Answers false after one full period `every`
+/// in which the record stayed silenced and its height did not move. No height was decided
+/// on this node in that time (`commit` closes a decided height in the record before
+/// anything else, also while the seat is silenced), so the chain may be waiting for this
+/// seat, and the retry lifts the silence itself. Every height that is decided meanwhile
+/// starts the period again. The record is looked at fifty times a period. A silence that
+/// was lifted and set again between two looks is taken for the one that stood before; the
+/// height that was decided in between has started the period again.
+fn a_later_block_lifts_the_silence(record: &hk_consensus::SignRecord, every: std::time::Duration) -> bool {
+    let mut stood_at = record.stands_at().0;
+    let mut quiet_since = std::time::Instant::now();
+    loop {
+        if !record.is_silenced() {
+            return true;
+        }
+        let at = record.stands_at().0;
+        if at != stood_at {
+            stood_at = at;
+            quiet_since = std::time::Instant::now();
+        }
+        if quiet_since.elapsed() >= every {
+            return false;
+        }
+        std::thread::sleep(every / 50);
+    }
+}
+
+/// v0.19.14: a seat that was silenced because `block` could not be written tries that write
+/// again every `every`, so that it also comes back when no further block is decided
+/// meanwhile (the chain may be waiting for this very seat). When the write succeeds the
+/// retry leaves the lift to a later block (`commit`: the chain is moving then, and no vote
+/// of an open height was withheld) and ends as soon as the record is no longer silenced. It
+/// lifts the silence itself only after one full period in which the record stayed silenced
+/// and no height was decided on this node (`a_later_block_lifts_the_silence`). One line
+/// says that the block is in the block log, and the answer is what follows
+/// (`AfterRetryWrite`). After a try that fails, the retry looks at the record. When the
+/// record is no longer silenced (as when a later block was written and lifted the silence),
+/// the retry ends and this block is not tried again. While the record is silenced the retry
+/// goes on, also when a later failed write has set that silence. A block that was never
+/// written is missing from this node's block log (history is served from the height after
+/// it), and sync takes it again only if the node is started again before its next snapshot.
+/// Only a block whose failed write silenced the seat is tried again, each by a retry of its
+/// own (`commit`).
+pub(crate) fn retry_until_written(
+    store: &NodeStore,
+    block: &StoredBlock,
+    record: &hk_consensus::SignRecord,
+    every: std::time::Duration,
+) -> AfterRetryWrite {
+    loop {
+        std::thread::sleep(every);
+        let written = store.save_block(block).is_ok();
+        if written {
+            // The block is in the block log. A chain that is moving has this node commit
+            // its next block, and that commit lifts the silence: the lift is left to it.
+            let after = if a_later_block_lifts_the_silence(record, every) {
+                AfterRetryWrite::Nothing
+            } else {
+                after_retry_write(record.lift_silence())
+            };
+            match after {
+                AfterRetryWrite::Nothing => info!(
+                    height = block.height,
+                    "the block that could not be written is in the block log now (a later block had lifted the silence)"
+                ),
+                AfterRetryWrite::SignsAgain => warn!(
+                    height = block.height,
+                    "the block that could not be written is in the block log now: this seat signs again"
+                ),
+                AfterRetryWrite::EndProcess => error!(
+                    height = block.height,
+                    "the block that could not be written is in the block log now. This seat was asked for \
+                     signatures while it was silenced and gave none, and it is not asked for them again \
+                     while this process runs: the node ends now (exit status {EXIT_TO_BE_STARTED_AGAIN}) so \
+                     that it is started again and signs what it withheld"
+                ),
+            }
+            return after;
+        }
+        if !record.is_silenced() {
+            warn!(
+                height = block.height,
+                "a later block is written and this seat signs again; the block that could not be written \
+                 is still not written and is not tried again: this height is missing from this node's \
+                 block log"
+            );
+            return AfterRetryWrite::Nothing;
+        }
+    }
+}
+
+/// v0.19.14: start the retry of `block`'s write (`retry_until_written`) on a thread of its
+/// own, so that no file is written on the runtime that runs consensus and the retry needs no
+/// runtime. When the retry answers `AfterRetryWrite::EndProcess` the thread calls `end` with
+/// `EXIT_TO_BE_STARTED_AGAIN`. When the thread cannot be started the node says so: that block
+/// is not tried again and the silence ends when a later block is written (`commit`). Where
+/// no later block is decided, only a new start of the node ends the silence, and the line
+/// says that too.
+pub(crate) fn retry_block_write(
+    store: Arc<NodeStore>,
+    block: StoredBlock,
+    record: hk_consensus::SignRecord,
+    every: std::time::Duration,
+    end: EndProcess,
+) {
+    let height = block.height;
+    let retry = move || {
+        if retry_until_written(&store, &block, &record, every) == AfterRetryWrite::EndProcess {
+            end(EXIT_TO_BE_STARTED_AGAIN);
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("hk-block-retry".into()).spawn(retry) {
+        error!(
+            %e,
+            height,
+            "the retry of the block write could not be started: the block of this height is not tried \
+             again, and this seat signs again when a later block is written. If no later block is \
+             decided, start this node again once the block disk can be written; the block of this \
+             height is then taken from a peer, unless a snapshot at or above it was written"
+        );
+    }
+}
+
+/// v0.19.14: what a node says, once, when a block that could not be written has silenced its
+/// seat (`commit`). It names the lines that end the wait: the line that says the block is in
+/// the block log (`retry_until_written`), or a line that says the block is not tried again
+/// (`retry_until_written`, `retry_block_write`). Every way the retry ends has one of them.
+pub(crate) const SILENCED_SEAT_NOTICE: &str = "a decided block could not be written to the block log: this seat \
+     signs nothing until that block, or a later one, is written. The node stays up, follows the chain and tries \
+     the write again every few seconds. Until the line that says the block is in the block log, or the line \
+     that says it is not tried again, the block is held in memory only: do not stop or restart this node \
+     before one of them. Free the block disk (or repair it)";
+
+/// v0.19.14, for the devnet gate: is this the commit that is made to fail? `at` is the height
+/// `HK_DEVNET_FAIL_COMMIT_AT` names. The first commit of that height in this process fails,
+/// once (`done`), before the chain is touched. (node.rs refuses a start that carries the
+/// variable on a network that pins its proof system, unless the operator overrides that
+/// refusal with `HK_ALLOW_DEVNET_SWITCHES=1`.)
+pub(crate) fn fails_on_purpose(at: Option<u64>, height: u64, done: &std::sync::atomic::AtomicBool) -> bool {
+    at == Some(height) && !done.swap(true, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// The height `HK_DEVNET_FAIL_COMMIT_AT` names, read once (a value that is no number names
+/// no height).
+fn devnet_fail_commit_at() -> Option<u64> {
+    static AT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *AT.get_or_init(|| std::env::var("HK_DEVNET_FAIL_COMMIT_AT").ok().and_then(|v| v.parse::<u64>().ok()))
+}
+
+/// v0.19.14: what an operator does with a snapshot this node does not restore from
+/// (`restore_from_store` ends both of its snapshot refusals with it): one file is moved out
+/// of the home and everything else stays. The home also holds the key file, the signer state
+/// files and the sign record, which a seat keeps for as long as it keeps its key.
+pub(crate) const REFUSED_SNAPSHOT_INSTRUCTION: &str = "Move that one file out of this node's home (snapshot4.bin, \
+     unless an older-format snapshot3.bin, snapshot2.bin or snapshot.bin there is at a higher height) and leave \
+     everything else in place: the key file, the signer state files (consensus_state*.bin), sign_record.bin \
+     and the block log stay where they are. Then start again: the node restores from the next snapshot it \
+     finds (a kept snapshot4.prev.bin is used once it is renamed to snapshot4.bin), or else replays its block \
+     log from the first block, and takes what the log does not hold from its peers";
 
 /// v0.19.13: the wait before the height restarts after its `failures`-th consecutive commit
 /// failure: `RESTART_WAIT_STEP` each, at most `RESTART_WAIT_MAX`.
@@ -954,6 +1264,7 @@ impl SharedHandles {
             rotation_v2_from: u64::MAX,
             pending_set_changes: Default::default(),
             signer_gauge: Arc::new(Mutex::new((0, 0))),
+            sign_record: hk_consensus::SignRecord::in_memory(),
             tx_index: Default::default(),
             acct_index: Default::default(),
             self_peer_id: String::new(),
@@ -1172,10 +1483,19 @@ pub struct HkApp {
     highest_issued_epoch: u64,
     /// Shared handle to the engine's operational signer — `rotate_to` swaps the live tree.
     op_handle: HkPriv,
+    /// v0.19.14: this seat's sign record, the one the engine's provider asks (`HkApp::new` is
+    /// given it; node.rs `start` opens it and hands the same record to both).
+    sign_record: hk_consensus::SignRecord,
+    /// v0.19.14: how this node ends its process when it has to be started again
+    /// (`retry_block_write`): `std::process::exit`.
+    end_process: EndProcess,
     /// Node home dir, for per-epoch persisted signer state files.
     home_dir: PathBuf,
     /// Demo/ops override: if set, ALSO rotate every N committed heights (`HK_ROTATE_EVERY`).
     /// The production trigger is the R1 leaf-budget threshold — always on, no env needed.
+    /// v0.19.14: on a network that pins its proof system a node does not start with it set to a
+    /// number above 0, unless `HK_ALLOW_DEVNET_SWITCHES=1` is set too (node.rs
+    /// `devnet_switches_set`).
     rotate_every: Option<u64>,
     /// R15b (v0.18.2): the block-time FLOOR. With signing at ~0.2 ms (R15) a devnet decides
     /// every ~0.11 s and a WAN fleet would run as fast as its round trips — and every block
@@ -1226,6 +1546,7 @@ impl HkApp {
         genesis: &HkGenesis,
         master_seed: [u8; 32],
         op_handle: HkPriv,
+        sign_record: hk_consensus::SignRecord,
         home_dir: PathBuf,
         set_history: hk_consensus::SetHistory,
         verifiers: Option<PoolVerifiers>,
@@ -1288,7 +1609,15 @@ impl HkApp {
         let mut mempool = crate::mempool::Mempool::default();
         if let Some(v) = verifiers {
             mempool.set_proof_verifier(v.pool.clone());
-            chain.verifier = v.pool;
+            // v0.19.14: the chain applies by the same verifier behind a guard: a proof whose
+            // check panics, and panics again when it is run once more, is refused like one
+            // that does not verify, on the commit of a decided block and on the replay of
+            // stored blocks at start
+            // (`GuardedProofVerifier`; `restore_from_store` carries the chain's verifier
+            // over). The door above keeps the verifier as given and its own boundary (rpc.rs
+            // `door_proof_check`): there a check that gives no answer refuses the tx without
+            // remembering its txid.
+            chain.verifier = guarded_proof_verifier(v.pool);
         }
         let root = RootSecret::from_seed(&master_seed);
         let my_root_pk = root.public_bytes().to_vec();
@@ -1340,6 +1669,8 @@ impl HkApp {
             current_epoch: 0,
             highest_issued_epoch: 0,
             op_handle,
+            sign_record,
+            end_process: Arc::new(|status: i32| std::process::exit(status)),
             home_dir,
             rotate_every,
             min_block_interval,
@@ -1423,6 +1754,7 @@ impl HkApp {
             rotation_v2_from: self.rotation_v2_from,
             pending_set_changes: self.pending_set_changes.clone(),
             signer_gauge: self.signer_gauge.clone(),
+            sign_record: self.sign_record.clone(),
             tx_index: self.tx_index.clone(),
             acct_index: self.acct_index.clone(),
             self_peer_id: String::new(),
@@ -1440,6 +1772,33 @@ impl HkApp {
     /// Owned snapshot of the current validator set (engine replies + RPC share it).
     pub fn validator_set(&self) -> HkValidatorSet {
         self.validators.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// For tests: put another sign record in the place of the one `new` was given.
+    #[cfg(test)]
+    pub(crate) fn set_sign_record(&mut self, record: hk_consensus::SignRecord) {
+        self.sign_record = record;
+    }
+
+    /// For tests: put `end` in the place of `std::process::exit`, so that a test sees the
+    /// status this node would end its process with and goes on.
+    #[cfg(test)]
+    pub(crate) fn set_end_process(&mut self, end: EndProcess) {
+        self.end_process = end;
+    }
+
+    /// v0.19.14: the engine decided `height`. `commit` moves the sign record above the height
+    /// before it does anything else, so this process signs nothing more for it, also when
+    /// the commit fails and the height is started again. When the seat signed at that height
+    /// the move is also written to the record's file and holds for a later process
+    /// (`SignRecord::close_height`).
+    pub fn close_signing_at(&self, height: HkHeight) {
+        self.sign_record.close_height(height.as_u64());
+    }
+
+    /// v0.19.14: is this node a seat of the current validator set?
+    fn is_seated(&self) -> bool {
+        self.validators.lock().unwrap_or_else(|e| e.into_inner()).get_by_address(&self.address).is_some()
     }
 
     /// R1.b: tick-based rotation-threshold check. The commit-path check (R1) is
@@ -2066,10 +2425,29 @@ impl HkApp {
             agg_ms = t_agg.elapsed().as_millis() as u64;
 
             let t_apply = std::time::Instant::now();
+            let panics_before = proof_check_panics();
             let receipts = chain
                 .apply_block_verified(height, time, &txs, Some(&sig_verdicts))
                 .map_err(|e| eyre!("apply_block failed: {e}"))?;
             apply_ms = t_apply.elapsed().as_millis() as u64;
+            // v0.19.14: one line of the node's own per block, with the height, when the check
+            // of a pool proof panicked during this apply. Each such check was run once more
+            // (`GuardedProofVerifier`): one that panicked again counted as a proof that does
+            // not verify and its transaction was refused (its receipt says so); one that
+            // answered is judged by that answer and has a warn line of its own. The block
+            // applied. The node logs no proof bytes; the runtime prints each panic as it
+            // happens, with the library's message. Apply is the only caller of the guarded
+            // verifier and runs on one task, so the difference is this block's.
+            let caught = proof_check_panics().saturating_sub(panics_before);
+            if caught > 0 {
+                error!(
+                    height,
+                    caught,
+                    since_start = proof_check_panics(),
+                    replay = !live_agg,
+                    "the check of a pool proof PANICKED during block apply and was run once more: a check that panicked again counts as a proof that does not verify and its transaction is refused (its receipt starts `rejected: pool proof rejected`); a check that answered the second time is judged by that answer. The block applied. Compare app_hash at this height with another node"
+                );
+            }
 
             // Record receipts + prune the mempool and the bundle queue.
             //
@@ -2458,6 +2836,21 @@ impl HkApp {
     ) -> Result<()> {
         let height = certificate.height.as_u64();
 
+        // v0.19.14: the height is decided. The sign record is closed for it here, before
+        // anything of the commit can fail: this seat signs nothing more for a decided height,
+        // whether the block commits or the height is started again (`close_signing_at`).
+        self.close_signing_at(certificate.height);
+
+        // v0.19.14, the devnet gate only (`fails_on_purpose`).
+        {
+            static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if fails_on_purpose(devnet_fail_commit_at(), height, &DONE) {
+                return Err(eyre!(
+                    "the commit of height {height} is made to fail once (HK_DEVNET_FAIL_COMMIT_AT, the devnet gate's switch)"
+                ));
+            }
+        }
+
         let value = self
             .undecided
             .range((height, i64::MIN)..=(height, i64::MAX))
@@ -2581,21 +2974,47 @@ impl HkApp {
         }
 
         // ---- P3.0/WS-B: persist. Block log every height; full snapshot + WAL reset
-        // every SNAPSHOT_EVERY. Persistence failures are LOUD but non-fatal on the
-        // live path: consensus safety never depends on this node's disk (a restart
-        // simply replays less / value-syncs the gap).
+        // every SNAPSHOT_EVERY. A block, a snapshot or an index that cannot be written is
+        // loud and the node goes on (a restart replays more; an unwritten block is taken by
+        // sync only if the node is started again before its next snapshot).
+        // v0.19.14: a seat whose decided block could not be written signs nothing until a
+        // block is written again (`after_block_write`): it does not help to decide blocks
+        // it cannot keep.
         if let Some(store) = self.store.clone() {
             let t_save = std::time::Instant::now();
-            match store.save_block(&StoredBlock { height, value_bytes, certificate: cert_dto, agg_valid })
-            {
+            let stored = StoredBlock { height, value_bytes, certificate: cert_dto, agg_valid };
+            match store.save_block(&stored) {
                 Ok(()) => {
                     if self.history_min == 0 {
                         self.history_min = height;
                         store.set_disk_min(height);
                     }
+                    // A lift here does not end the process, whatever was refused meanwhile: a
+                    // later block is decided and written, so the chain was moving and the votes
+                    // this seat withheld belong to heights that are decided.
+                    if after_block_write(true, self.is_seated()) == AfterBlockWrite::LiftSilence
+                        && self.sign_record.lift_silence().was_silenced()
+                    {
+                        warn!(height, "the block log is written again: this seat signs again from here");
+                    }
                 }
                 Err(e) => {
-                    error!(%e, height, "failed to persist block — restart will value-sync this height");
+                    let silenced_by_this = after_block_write(false, self.is_seated()) == AfterBlockWrite::Silence
+                        && self.sign_record.silence();
+                    if silenced_by_this {
+                        error!(%e, height, "{SILENCED_SEAT_NOTICE}");
+                        retry_block_write(store.clone(), stored, self.sign_record.clone(), BLOCK_WRITE_RETRY_EVERY, self.end_process.clone());
+                    } else {
+                        // Not silenced by this failure: a node that holds no seat, or a seat
+                        // that an earlier failed write has silenced (that block is the one the
+                        // retry holds, when its thread could be started; this one is not tried
+                        // again).
+                        error!(
+                            %e,
+                            height,
+                            "failed to persist block: this height is missing from this node's block log; history is served from the next height on"
+                        );
+                    }
                     // R10 v2: the disk suffix now starts past this hole; the RAM window
                     // still covers it for `decided_window()` heights.
                     self.history_min = height + 1;
@@ -2749,12 +3168,31 @@ impl HkApp {
             // node.rs calls before this), so the image swap cannot smuggle a rotation rule in.
             let got = st.state_commitment().0;
             if got != snap.app_hash {
+                // v0.19.14: the refusal ends with the same instruction as the one below.
                 return Err(eyre!(
                     "snapshot integrity FAILURE at height {}: recomputed C(Σ) {} != recorded {} — \
-                     refusing to run on corrupt state (wipe this node's home or restart --fresh)",
+                     refusing to run on this snapshot. {}",
                     snap.height,
                     hex::encode(&got[..8]),
-                    hex::encode(&snap.app_hash[..8])
+                    hex::encode(&snap.app_hash[..8]),
+                    REFUSED_SNAPSHOT_INSTRUCTION
+                ));
+            }
+            // v0.19.14: above height 0 a snapshot lists the validator set that follows its
+            // height: every snapshot a node writes does (`make_snapshot`), and a set has at
+            // least one seat. One that lists none is refused here, before anything of it is
+            // installed. At height 0 no block has been applied and the genesis set is that
+            // set, so an empty list is taken there. Both heights are asked: the image's own
+            // and the height of the state inside it, which the commitment checked above covers.
+            if snap.validators.is_empty() && (snap.height > 0 || st.height > 0) {
+                return Err(eyre!(
+                    "snapshot REFUSED: it lists no validators at height {} (the state inside it is at \
+                     height {}). Every snapshot a node writes lists its validator set, and only a \
+                     snapshot at height 0 may leave the list empty (the genesis set then stands), so \
+                     this file is damaged or was not written by a node. {}",
+                    snap.height,
+                    st.height,
+                    REFUSED_SNAPSHOT_INSTRUCTION
                 ));
             }
             *self.chain.lock().unwrap() = st;
@@ -3863,7 +4301,7 @@ mod v0_19_13_pool_commit_tests {
             chain: None,
             vk_pins: None,
         };
-        let app = HkApp::new(HkAddress::new([7; 20]), &genesis, seed, op, std::env::temp_dir(), Default::default(), None)
+        let app = HkApp::new(HkAddress::new([7; 20]), &genesis, seed, op, hk_consensus::SignRecord::in_memory(), std::env::temp_dir(), Default::default(), None)
             .expect("the test genesis starts an app");
         *app.chain.lock().unwrap() = chain;
         app
@@ -4381,7 +4819,7 @@ mod v0_19_13_tests {
             chain: None,
             vk_pins: None,
         };
-        let mut app = HkApp::new(addr(7), &genesis, seed, op, std::env::temp_dir(), Default::default(), None)
+        let mut app = HkApp::new(addr(7), &genesis, seed, op, hk_consensus::SignRecord::in_memory(), std::env::temp_dir(), Default::default(), None)
             .expect("the test genesis starts an app");
         let next = app.chain.lock().unwrap().height + 1;
         app.current_height = HkHeight::new(next);
@@ -4833,5 +5271,908 @@ mod v0_19_13_tests {
                 "the count starts again"
             );
         });
+    }
+
+    /// v0.19.14: the engine's decision closes the height in the seat's sign record before
+    /// anything of the commit can fail. After a commit that failed, nothing is signed for that
+    /// height (not the votes the seat cast there, not a vote of a later round), and the next
+    /// height is signed.
+    /// Caught mutant: take `close_signing_at` out of `commit` and the first `closed` assertion fails.
+    #[test]
+    fn v0_19_14_a_decided_height_is_closed_in_the_sign_record_before_the_commit() {
+        use hk_consensus::sign_record::{Allowed, Refusal, Step};
+        on_big_stack(|| {
+            let mut app = test_app();
+            let record = hk_consensus::SignRecord::in_memory();
+            app.set_sign_record(record.clone());
+            let h = app.current_height.as_u64();
+            assert_eq!(record.admit(h, 0, Step::Prevote, false, [1u8; 32]), Ok(Allowed::New));
+            assert_eq!(record.admit(h, 0, Step::Precommit, true, [2u8; 32]), Ok(Allowed::New));
+
+            // The engine decides a value this node does not hold: the commit fails.
+            let unknown = HkValue::new(Bytes::from_static(b"never received")).id();
+            let certificate: CommitCertificate<HkContext> = CommitCertificate {
+                height: HkHeight::new(h),
+                round: Round::new(0),
+                value_id: unknown,
+                commit_signatures: vec![],
+            };
+            assert!(app.commit(certificate, VoteExtensions::default()).is_err());
+            assert_eq!(app.current_height.as_u64(), h, "the height is not committed");
+
+            let closed = Err(Refusal::BelowHeight { record_height: h + 1 });
+            assert_eq!(record.admit(h, 0, Step::Prevote, false, [1u8; 32]), closed);
+            assert_eq!(record.admit(h, 0, Step::Precommit, true, [2u8; 32]), closed);
+            assert_eq!(record.admit(h, 1, Step::Prevote, false, [3u8; 32]), closed);
+            assert_eq!(record.admit(h + 1, 0, Step::Prevote, false, [4u8; 32]), Ok(Allowed::New));
+        });
+    }
+
+    /// v0.19.14: the app closes decided heights in the record `HkApp::new` was given, the one
+    /// the engine's provider asks, and the handle the RPC reads the silence from is on that
+    /// same record.
+    /// Caught mutant: let `HkApp::new` keep another record than the one it is given and the
+    /// record given stays open.
+    #[test]
+    fn v0_19_14_the_app_closes_heights_in_the_record_it_was_given() {
+        use hk_consensus::sign_record::{Allowed, Refusal, Step};
+        on_big_stack(|| {
+            let seed = [0x51u8; 32];
+            let op = HkPriv::from_seed(seed);
+            let genesis = HkGenesis {
+                chain_start_time: 1,
+                validators: vec![GenesisValidator { root_pk: vec![7u8; 48], public_key: op.public(), voting_power: 1 }],
+                chain: None,
+                vk_pins: None,
+            };
+            let record = hk_consensus::SignRecord::in_memory();
+            let app = HkApp::new(addr(7), &genesis, seed, op, record.clone(), std::env::temp_dir(), Default::default(), None)
+                .expect("the test genesis starts an app");
+            assert_eq!(record.admit(5, 0, Step::Prevote, false, [1u8; 32]), Ok(Allowed::New));
+            app.close_signing_at(HkHeight::new(5));
+            assert_eq!(record.stands_at(), (6, 0));
+            assert_eq!(
+                record.admit(5, 0, Step::Prevote, false, [1u8; 32]),
+                Err(Refusal::BelowHeight { record_height: 6 })
+            );
+            assert!(!app.handles().sign_record.is_silenced());
+            assert!(record.silence());
+            assert!(app.handles().sign_record.is_silenced(), "the RPC's handle is on the record the app was given");
+        });
+    }
+
+    /// v0.19.14: the gate's failing commit fails the named height once, and no other height.
+    #[test]
+    fn v0_19_14_the_gates_failing_commit_fails_one_height_once() {
+        use std::sync::atomic::AtomicBool;
+        let done = AtomicBool::new(false);
+        assert!(!super::fails_on_purpose(None, 7, &done));
+        assert!(!super::fails_on_purpose(Some(8), 7, &done));
+        assert!(super::fails_on_purpose(Some(7), 7, &done), "the named height fails");
+        assert!(!super::fails_on_purpose(Some(7), 7, &done), "once");
+        assert!(!super::fails_on_purpose(Some(7), 8, &done));
+    }
+
+    /// A fresh home whose block log cannot be written: a file stands where its `blocks`
+    /// folder goes. `give_the_block_folder_back` makes it writable again.
+    fn home_without_a_block_folder(tag: &str) -> (std::path::PathBuf, std::sync::Arc<crate::store::NodeStore>) {
+        let home = std::env::temp_dir().join(format!("hk_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let store = std::sync::Arc::new(crate::store::NodeStore::open(&home).expect("a store in a fresh home"));
+        let blocks = home.join("blocks");
+        let _ = std::fs::remove_dir_all(&blocks);
+        std::fs::write(&blocks, b"not a folder").unwrap();
+        (home, store)
+    }
+
+    fn give_the_block_folder_back(home: &std::path::Path) {
+        let blocks = home.join("blocks");
+        std::fs::remove_file(&blocks).unwrap();
+        std::fs::create_dir_all(&blocks).unwrap();
+    }
+
+    /// A block as the block log stores it, at `height`. The retry writes what it is given.
+    fn a_stored_block(height: u64) -> crate::store::StoredBlock {
+        let certificate: CommitCertificate<HkContext> = CommitCertificate {
+            height: HkHeight::new(height),
+            round: Round::new(0),
+            value_id: HkValue::new(Bytes::from_static(b"a block")).id(),
+            commit_signatures: vec![],
+        };
+        crate::store::StoredBlock {
+            height,
+            value_bytes: b"a block".to_vec(),
+            certificate: crate::codec::RawCommitCertificate::from(&certificate),
+            agg_valid: false,
+        }
+    }
+
+    /// In the place of `std::process::exit`: it keeps the status the node would end its
+    /// process with, and the test goes on.
+    fn end_recorder() -> (super::EndProcess, std::sync::Arc<Mutex<Option<i32>>>) {
+        let seen = std::sync::Arc::new(Mutex::new(None));
+        let slot = seen.clone();
+        (std::sync::Arc::new(move |status| *slot.lock().unwrap() = Some(status)), seen)
+    }
+
+    /// Wait, `limit` at most, until `done` answers true. Answers whether it did.
+    fn wait_until(limit: Duration, done: impl Fn() -> bool) -> bool {
+        let started = std::time::Instant::now();
+        while started.elapsed() < limit {
+            if done() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        done()
+    }
+
+    /// The next block of the app's chain, with no transaction, committed as a decided block
+    /// is. Answers its height.
+    fn commit_next(app: &mut HkApp) -> u64 {
+        let height = app.current_height;
+        let parent = app.chain.lock().unwrap().state_commitment().0;
+        let value = HkValue::new(Bytes::from(batch_bytes(parent, vec![])));
+        app.received_verified_proposal(height, Round::new(0), Round::Nil, addr(8), value.clone())
+            .expect("a value this node votes for");
+        let certificate: CommitCertificate<HkContext> =
+            CommitCertificate { height, round: Round::new(0), value_id: value.id(), commit_signatures: vec![] };
+        app.commit(certificate, VoteExtensions::default()).expect("the block commits");
+        height.as_u64()
+    }
+
+    /// The node's app with `record` as its sign record, a recorder in the place of
+    /// `std::process::exit`, and the address of its genesis seat or, for a node that holds no
+    /// seat, another address.
+    fn app_on_record(
+        seated: bool,
+        record: &hk_consensus::SignRecord,
+    ) -> (HkApp, std::sync::Arc<Mutex<Option<i32>>>) {
+        let mut app = test_app();
+        app.set_sign_record(record.clone());
+        let (end, ended) = end_recorder();
+        app.set_end_process(end);
+        app.address = if seated { app.validator_set().iter().next().expect("one seat").address } else { addr(0xEE) };
+        assert_eq!(app.is_seated(), seated);
+        (app, ended)
+    }
+
+    /// v0.19.14: a silenced seat writes the block it could not write as soon as the block log
+    /// can be written again, with no further commit, and signs again. The seat was asked for
+    /// no signature while it was silenced, so its process is not ended.
+    /// Caught mutant: let the retry count every try as failed and the silence is never lifted.
+    #[test]
+    fn v0_19_14_a_silenced_seat_writes_its_block_again_without_a_new_commit() {
+        use hk_consensus::sign_record::{Allowed, Step};
+        let (home, store) = home_without_a_block_folder("block_retry");
+        let record = hk_consensus::SignRecord::in_memory();
+        assert!(record.silence());
+        let (end, ended) = end_recorder();
+
+        super::retry_block_write(store.clone(), a_stored_block(7), record.clone(), Duration::from_millis(25), end);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(record.is_silenced(), "the block log cannot be written: still silenced");
+
+        give_the_block_folder_back(&home);
+        assert!(
+            wait_until(Duration::from_secs(10), || !record.is_silenced()),
+            "the block is written: the silence is lifted"
+        );
+        assert!(store.load_block(7).expect("the block log reads").is_some(), "the block is in the block log");
+        assert_eq!(record.admit(8, 0, Step::Prevote, false, [1u8; 32]), Ok(Allowed::New));
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(*ended.lock().unwrap(), None, "nothing was asked of the seat meanwhile: the process goes on");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// v0.19.14: when the retry has written its block it leaves the lift to a later block.
+    /// While heights are decided on this node and no block is written, the silence stays:
+    /// every decided height starts the retry's period again. When a later block is written
+    /// and its commit lifts the silence, the retry ends and nothing follows, although the
+    /// seat refused a vote while it was silenced: its chain was moving.
+    /// Caught mutant: let the retry lift the silence as soon as its block is written, or one
+    /// period after that whatever was decided meanwhile, and it ends the seat's process
+    /// while heights are decided; take the retry's look at the silence out and it does not
+    /// end when a later block has lifted the silence.
+    #[test]
+    fn v0_19_14_the_retry_leaves_the_lift_to_a_later_block_while_heights_are_decided() {
+        use super::{retry_until_written, AfterRetryWrite};
+        use hk_consensus::sign_record::{Lifted, Refusal, Step};
+        let home = std::env::temp_dir().join(format!("hk_block_retry_later_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let store = std::sync::Arc::new(crate::store::NodeStore::open(&home).expect("a store in a fresh home"));
+        let record = hk_consensus::SignRecord::in_memory();
+        assert!(record.silence());
+        assert_eq!(record.admit(8, 0, Step::Prevote, false, [1u8; 32]), Err(Refusal::Silenced));
+
+        // The block log can be written: the first try, one period after the start, writes
+        // the block. The period is two seconds, so that each step below has that long to
+        // be reached on a busy machine.
+        let period = Duration::from_secs(2);
+        let retry = {
+            let (store, record) = (store.clone(), record.clone());
+            std::thread::spawn(move || retry_until_written(&store, &a_stored_block(7), &record, period))
+        };
+        assert!(
+            wait_until(Duration::from_secs(10), || matches!(store.load_block(7), Ok(Some(_)))),
+            "the retry wrote the block"
+        );
+
+        // Heights are decided on this node, each closed in the record as `commit` closes
+        // it, for a period and a half, and no block is written: the silence stays.
+        let next = std::cell::Cell::new(8u64);
+        let decide_a_height = || record.close_height(next.replace(next.get() + 1));
+        let deciding = std::time::Instant::now();
+        while deciding.elapsed() < period * 3 / 2 {
+            decide_a_height();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !retry.is_finished() && record.is_silenced(),
+            "heights are decided and no block is written: the retry leaves the silence"
+        );
+
+        // A later block is written: its commit lifts the silence. The retry ends, also
+        // while more heights are decided, and nothing follows.
+        assert_eq!(record.lift_silence(), Lifted::Refused);
+        let ended = wait_until(Duration::from_secs(10), || {
+            decide_a_height();
+            retry.is_finished()
+        });
+        assert!(ended, "a later block lifted the silence: the retry ends");
+        assert_eq!(
+            retry.join().expect("the retry ends in order"),
+            AfterRetryWrite::Nothing,
+            "a later block lifted the silence: the process goes on"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// v0.19.14: what follows the retry's write, case by case; the status the process ends
+    /// with, the one the engine ends it with when an actor has failed; and the period of a
+    /// node's retry, five seconds (the tests of this crate run on a shorter one).
+    /// Caught mutant: answer `SignsAgain` for `Refused` and the third assertion fails.
+    #[test]
+    fn v0_19_14_the_retry_ends_the_process_only_when_its_own_lift_finds_a_refused_request() {
+        use super::{after_retry_write, AfterRetryWrite, BLOCK_WRITE_RETRY_NODE_MS, EXIT_TO_BE_STARTED_AGAIN};
+        use hk_consensus::sign_record::Lifted;
+        assert_eq!(after_retry_write(Lifted::NotSilenced), AfterRetryWrite::Nothing);
+        assert_eq!(after_retry_write(Lifted::NothingRefused), AfterRetryWrite::SignsAgain);
+        assert_eq!(after_retry_write(Lifted::Refused), AfterRetryWrite::EndProcess);
+        assert_eq!(EXIT_TO_BE_STARTED_AGAIN, 70);
+        assert_eq!(BLOCK_WRITE_RETRY_NODE_MS, 5_000);
+    }
+
+    /// v0.19.14: the line a silenced seat is told with names the lines that end the wait,
+    /// and says to leave the node running until one of them: the line of a block that is in
+    /// the block log, or the line of a block that is not tried again.
+    /// Caught mutant: name one of the two lines only, or drop the instruction.
+    #[test]
+    fn v0_19_14_the_notice_of_a_silenced_seat_names_the_lines_that_end_the_wait() {
+        let notice = super::SILENCED_SEAT_NOTICE;
+        assert!(notice.starts_with("a decided block could not be written to the block log"), "{notice}");
+        assert!(notice.contains("the line that says the block is in the block log"), "{notice}");
+        assert!(notice.contains("the line that says it is not tried again"), "{notice}");
+        assert!(notice.contains("do not stop or restart this node before one of them"), "{notice}");
+    }
+
+    /// v0.19.14: the app as `HkApp::new` builds it, with no recorder put in its place, ends
+    /// the process with the status it is given. The test starts its own test binary once
+    /// more, for this test alone, and reads the status that process ends with.
+    /// Caught mutant: let the app's way to end the process do nothing and the second process
+    /// ends with status 0.
+    #[test]
+    fn v0_19_14_the_app_ends_the_process_with_the_status_it_is_given() {
+        const IN_THE_SECOND_PROCESS: &str = "HK_TEST_THE_APP_ENDS_THE_PROCESS";
+        if std::env::var_os(IN_THE_SECOND_PROCESS).is_some() {
+            on_big_stack(|| {
+                let app = test_app();
+                (app.end_process)(super::EXIT_TO_BE_STARTED_AGAIN);
+            });
+            return;
+        }
+        let second = std::process::Command::new(std::env::current_exe().expect("the path of this test binary"))
+            .arg("v0_19_14_the_app_ends_the_process_with_the_status_it_is_given")
+            .env(IN_THE_SECOND_PROCESS, "1")
+            .output()
+            .expect("the test binary starts once more");
+        assert_eq!(
+            second.status.code(),
+            Some(super::EXIT_TO_BE_STARTED_AGAIN),
+            "the second process ends with the status the app was given"
+        );
+    }
+
+    /// v0.19.14: the commit itself starts the retry. Through the real commit, with a block
+    /// log that cannot be written: a seat is silenced. The next block cannot be written
+    /// either: the seat is silenced already, and that block starts no retry of its own. The
+    /// block log can be written again and no further block is committed: the retry the
+    /// first commit started writes its block and lifts the silence, and the second block
+    /// stays unwritten. A seat that was asked for a vote meanwhile, and refused it, then
+    /// ends its process with the status that has it started again, and the vote's place in
+    /// the record is still free; a seat that was asked for nothing signs on. A node that
+    /// holds no seat is not silenced and starts no retry: its blocks stay unwritten.
+    /// Caught mutant: take `retry_block_write` out of `commit` and the silence stays; let the
+    /// record forget the refused request, or answer `SignsAgain` for it, and no status is
+    /// seen; let a second block that cannot be written start a retry of its own and that
+    /// block is written too.
+    #[test]
+    fn v0_19_14_a_commit_whose_block_is_not_written_starts_the_retry_of_that_write() {
+        use hk_consensus::sign_record::{Allowed, Refusal, Step};
+        on_big_stack(|| {
+            for (seated, asked) in [(true, false), (true, true), (false, false)] {
+                let (home, store) = home_without_a_block_folder(&format!("commit_retry_{seated}_{asked}"));
+                let record = hk_consensus::SignRecord::in_memory();
+                let (mut app, ended) = app_on_record(seated, &record);
+                app.attach_store(store.clone());
+
+                let h = commit_next(&mut app);
+                assert_eq!(app.current_height.as_u64(), h + 1, "the node follows the chain");
+                assert_eq!(record.is_silenced(), seated, "a seat whose block was not written is silenced");
+                // The next block cannot be written either.
+                assert_eq!(commit_next(&mut app), h + 1);
+                assert_eq!(app.current_height.as_u64(), h + 2, "the node follows the chain");
+                assert_eq!(record.is_silenced(), seated);
+                if asked {
+                    assert_eq!(record.admit(h + 2, 0, Step::Prevote, false, [1u8; 32]), Err(Refusal::Silenced));
+                }
+
+                // The block log can be written again. No further block is committed.
+                give_the_block_folder_back(&home);
+                if seated {
+                    assert!(
+                        wait_until(Duration::from_secs(10), || !record.is_silenced()),
+                        "the retry the commit started wrote the block: the silence is lifted"
+                    );
+                    assert!(store.load_block(h).expect("the block log reads").is_some(), "the block is in the block log");
+                } else {
+                    std::thread::sleep(Duration::from_millis(200));
+                    assert!(store.load_block(h).expect("the block log reads").is_none(), "no seat: no retry");
+                }
+                if asked {
+                    assert!(
+                        wait_until(Duration::from_secs(10), || ended.lock().unwrap().is_some()),
+                        "the seat withheld a vote: its process ends"
+                    );
+                    assert_eq!(*ended.lock().unwrap(), Some(super::EXIT_TO_BE_STARTED_AGAIN));
+                } else {
+                    std::thread::sleep(Duration::from_millis(100));
+                    assert_eq!(*ended.lock().unwrap(), None, "no vote was withheld: the process goes on");
+                }
+                assert!(
+                    store.load_block(h + 1).expect("the block log reads").is_none(),
+                    "only the block of the write that silenced the seat is tried again"
+                );
+                assert_eq!(app.current_height.as_u64(), h + 2, "no further block was committed");
+                assert_eq!(
+                    record.admit(h + 2, 0, Step::Prevote, false, [1u8; 32]),
+                    Ok(Allowed::New),
+                    "the place of the next vote is free"
+                );
+                let _ = std::fs::remove_dir_all(&home);
+            }
+        });
+    }
+
+    /// v0.19.14: what a block write means for signing, case by case.
+    #[test]
+    fn v0_19_14_a_block_write_silences_only_a_seat_and_only_when_it_fails() {
+        use super::{after_block_write, AfterBlockWrite};
+        assert_eq!(after_block_write(true, true), AfterBlockWrite::LiftSilence);
+        assert_eq!(after_block_write(true, false), AfterBlockWrite::LiftSilence);
+        assert_eq!(after_block_write(false, true), AfterBlockWrite::Silence);
+        assert_eq!(after_block_write(false, false), AfterBlockWrite::Nothing);
+    }
+
+    /// v0.19.14: through the real commit, with a block that cannot be written (a folder
+    /// stands where its file goes; later blocks can be written). The commit itself succeeds
+    /// and the node follows the chain. A seat is silenced: its record signs nothing. When a
+    /// later block is written the seat signs again, and its process goes on although it
+    /// refused a vote meanwhile: the chain was moving. The retry of the first block ends
+    /// then, and that block is not tried again. A node that holds no seat is never silenced.
+    /// Caught mutant: take `silence` out of `commit` and the `Silenced` assertion fails; take
+    /// `lift_silence` out and the last `admit` fails for the seat.
+    #[test]
+    fn v0_19_14_a_seat_whose_block_is_not_written_signs_nothing_until_one_is() {
+        use hk_consensus::sign_record::{Allowed, Refusal, Step};
+        on_big_stack(|| {
+            for seated in [true, false] {
+                let home = std::env::temp_dir().join(format!("hk_block_write_{}_{seated}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&home);
+                std::fs::create_dir_all(&home).unwrap();
+                let store = std::sync::Arc::new(crate::store::NodeStore::open(&home).expect("a store in a fresh home"));
+                let record = hk_consensus::SignRecord::in_memory();
+                let (mut app, ended) = app_on_record(seated, &record);
+                app.attach_store(store.clone());
+
+                // A folder stands where the file of the next block goes: that block cannot be
+                // written, the ones after it can.
+                let h = app.current_height.as_u64();
+                let in_the_way = home.join("blocks").join(format!("b{h:012}.bin"));
+                std::fs::create_dir_all(&in_the_way).unwrap();
+
+                assert_eq!(commit_next(&mut app), h);
+                assert_eq!(app.current_height.as_u64(), h + 1, "the node follows the chain");
+                let next = record.admit(h + 1, 0, Step::Prevote, false, [1u8; 32]);
+                if seated {
+                    assert_eq!(next, Err(Refusal::Silenced), "a seat whose block was not written signs nothing");
+                } else {
+                    assert_eq!(next, Ok(Allowed::New), "a node that holds no seat is not silenced");
+                }
+
+                // The next block is written, and the seat signs again.
+                let h2 = commit_next(&mut app);
+                assert_eq!(h2, h + 1);
+                assert!(store.load_block(h2).expect("the block log reads").is_some(), "the later block is written");
+                assert_eq!(
+                    record.admit(h2 + 1, 0, Step::Prevote, false, [2u8; 32]),
+                    Ok(Allowed::New),
+                    "a block is written again: the seat signs again"
+                );
+
+                // The silence was lifted by a later written block: the process goes on, and
+                // the retry of the first block has ended without writing it. (A seat's retry
+                // has two seconds for the one try that ends it; a node that holds no seat
+                // started none.)
+                std::thread::sleep(if seated { Duration::from_secs(2) } else { Duration::from_millis(200) });
+                assert_eq!(*ended.lock().unwrap(), None, "a later block lifted the silence: the process goes on");
+                std::fs::remove_dir_all(&in_the_way).unwrap();
+                std::thread::sleep(Duration::from_millis(200));
+                assert!(store.load_block(h).expect("the block log reads").is_none(), "the first block is not tried again");
+                let _ = std::fs::remove_dir_all(&home);
+            }
+        });
+    }
+}
+
+/// v0.19.14: what `restore_from_store` asks of a snapshot's validator list.
+///
+/// Run: `cargo test --offline -p hk-node v0_19_14_restore -- --nocapture`
+#[cfg(test)]
+mod v0_19_14_restore_tests {
+    use std::sync::Arc;
+
+    use hk_consensus::{HkAddress, HkPriv};
+
+    use super::HkApp;
+    use crate::genesis::{GenesisValidator, HkGenesis};
+    use crate::store::{NodeSnapshot, NodeStore};
+
+    /// hbs-lms builds its trees on large stack arrays: a consensus key is made on a 32 MiB
+    /// stack, as the node makes it.
+    fn on_big_stack<F: FnOnce() + Send + 'static>(f: F) {
+        std::thread::Builder::new().stack_size(32 * 1024 * 1024).spawn(f).unwrap().join().unwrap();
+    }
+
+    /// The node's app on a one-seat test genesis: no verifier, an empty chain at height 0.
+    fn test_app() -> HkApp {
+        let seed = [0x52u8; 32];
+        let op = HkPriv::from_seed(seed);
+        let genesis = HkGenesis {
+            chain_start_time: 1,
+            validators: vec![GenesisValidator { root_pk: vec![7u8; 48], public_key: op.public(), voting_power: 1 }],
+            chain: None,
+            vk_pins: None,
+        };
+        HkApp::new(HkAddress::new([7; 20]), &genesis, seed, op, hk_consensus::SignRecord::in_memory(), std::env::temp_dir(), Default::default(), None)
+            .expect("the test genesis starts an app")
+    }
+
+    /// The image this node writes with its chain at `height`; the chain is put back.
+    fn image_at(app: &HkApp, height: u64) -> NodeSnapshot {
+        let was = std::mem::replace(&mut app.chain.lock().unwrap().height, height);
+        let image = app.make_snapshot();
+        app.chain.lock().unwrap().height = was;
+        image
+    }
+
+    /// A snapshot above height 0 that lists no validators stops the start, and nothing of it
+    /// is installed: the chain and the set stay as they were. That holds whichever of the
+    /// image's two heights is above 0. At height 0 an empty list is taken and the genesis
+    /// set stands. An image as the node wrote it restores at its height with its set. An
+    /// image that fails its commitment check is refused with the same instruction as one
+    /// that lists no validators: one file is moved out of the home and everything else stays.
+    /// Caught mutant: take the refusal out of `restore_from_store`, ask only one of the two
+    /// heights, refuse at height 0 too, or refuse after the state is installed; end the
+    /// commitment refusal with another instruction and its `ends_with` assertion fails.
+    #[test]
+    fn restore_refuses_a_snapshot_that_lists_no_validators_above_height_0() {
+        on_big_stack(|| {
+            let home = std::env::temp_dir().join(format!(
+                "hk-v0-19-14-restore-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            ));
+            let store = Arc::new(NodeStore::open(&home).expect("the store opens"));
+            let mut app = test_app();
+            let genesis_set = app.validator_set();
+            assert_eq!(app.chain.lock().unwrap().height, 0, "the test chain starts at height 0");
+
+            // what the node writes at height 16: both heights and its one seat
+            let written = image_at(&app, 16);
+            assert_eq!((written.height, written.state.height, written.validators.len()), (16, 16, 1));
+
+            // above height 0 with no validators: refused, nothing installed
+            let mut no_seats = image_at(&app, 16);
+            no_seats.validators.clear();
+            store.save_snapshot(&no_seats).unwrap();
+            let refused = app.restore_from_store(&store).expect_err("no validators above height 0").to_string();
+            assert!(
+                refused.starts_with(
+                    "snapshot REFUSED: it lists no validators at height 16 (the state inside it is at height 16)"
+                ),
+                "{refused}"
+            );
+            assert!(refused.contains("snapshot4.bin"), "the file to move is named: {refused}");
+            assert_eq!(app.chain.lock().unwrap().height, 0, "nothing of the image is installed");
+            assert_eq!(app.validator_set(), genesis_set);
+
+            // an image whose recorded commitment is not the commitment of its state: refused
+            // too, nothing installed, and both refusals end with the one instruction: one
+            // file is moved out, the signer state files and the sign record stay
+            let mut wrong_commitment = image_at(&app, 16);
+            wrong_commitment.app_hash[0] ^= 1;
+            store.save_snapshot(&wrong_commitment).unwrap();
+            let failed = app.restore_from_store(&store).expect_err("the commitment does not match").to_string();
+            assert!(failed.starts_with("snapshot integrity FAILURE at height 16"), "{failed}");
+            assert_eq!(app.chain.lock().unwrap().height, 0, "nothing of the image is installed");
+            for text in [&refused, &failed] {
+                assert!(text.ends_with(super::REFUSED_SNAPSHOT_INSTRUCTION), "{text}");
+                assert!(text.contains("leave everything else in place"), "{text}");
+                assert!(text.contains("consensus_state*.bin") && text.contains("sign_record.bin"), "{text}");
+                assert!(!text.contains("wipe") && !text.contains("--fresh"), "{text}");
+            }
+
+            // the same when only one of the image's two heights is above 0
+            let mut own_height_zero = image_at(&app, 16);
+            own_height_zero.validators.clear();
+            own_height_zero.height = 0;
+            store.save_snapshot(&own_height_zero).unwrap();
+            assert!(app.restore_from_store(&store).is_err(), "the state inside the image is above height 0");
+            let mut state_at_zero = image_at(&app, 0);
+            state_at_zero.validators.clear();
+            state_at_zero.height = 16;
+            store.save_snapshot(&state_at_zero).unwrap();
+            assert!(app.restore_from_store(&store).is_err(), "the image's own height is above 0");
+            assert_eq!(app.chain.lock().unwrap().height, 0);
+            assert_eq!(app.validator_set(), genesis_set);
+
+            // at height 0 an empty list is taken and the genesis set stands
+            let mut at_zero = image_at(&app, 0);
+            at_zero.validators.clear();
+            store.save_snapshot(&at_zero).unwrap();
+            app.restore_from_store(&store).expect("at height 0 an empty list is taken");
+            assert_eq!(app.chain.lock().unwrap().height, 0);
+            assert_eq!(app.validator_set(), genesis_set);
+
+            // the image as the node wrote it: restored at its height, with its set
+            store.save_snapshot(&written).unwrap();
+            app.restore_from_store(&store).expect("an image that lists its validators restores");
+            assert_eq!(app.chain.lock().unwrap().height, 16);
+            assert_eq!(app.validator_set(), genesis_set);
+
+            std::fs::remove_dir_all(&home).ok();
+        });
+    }
+}
+
+/// v0.19.14: a pool proof whose check panics, also when it is run once more, is refused like
+/// one that does not verify, on the commit of a decided block and on the replay of a stored
+/// block at start (`restore_from_store`): the block commits, the chain lock stays usable,
+/// and the same verifier answers the proofs that follow. A check that panics once and
+/// answers when it is run again is judged by that answer. The stand-in verifier is wired
+/// through `HkApp::new`, as the node wires its own; no SP1 client is built.
+///
+/// Run: `cargo test --offline -p hk-node proof_guard -- --nocapture`
+#[cfg(test)]
+mod v0_19_14_proof_guard_tests {
+    use std::sync::Arc;
+
+    use bytes::Bytes;
+    use hk_consensus::{HkAddress, HkContext, HkHeight, HkPriv, HkValue};
+    use hk_primitives::H256;
+    use hk_state::pool::ProofVerifier;
+    use hk_state::tx::{SignedTx, Tx};
+    use malachitebft_app_channel::app::types::core::{CommitCertificate, Round, VoteExtensions};
+
+    use super::{guarded_proof_verifier, proof_check_panics, AggVerifyFn, HkApp, PoolVerifiers};
+    use crate::batch::{txid, Batch};
+    use crate::genesis::{GenesisValidator, HkGenesis};
+    use crate::mempool::test_fixtures::*;
+
+    /// The proof bytes whose check panics in `PanicsOnMarker`.
+    const MARKER: &[u8] = b"the check of this proof panics";
+
+    /// The count of checks that panicked is one number for the whole process. The two tests
+    /// of this module are the only ones of the crate that take a panicking check through the
+    /// guard; each holds this for its whole run, so each reads the count it moved itself.
+    static COUNTER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A stand-in verifier: the check of a proof that is `MARKER` panics, every time it is
+    /// run, and the runs are counted; any other proof is answered by an `EchoVerifier`,
+    /// which also counts the calls that reach it.
+    #[derive(Default)]
+    struct PanicsOnMarker {
+        echo: EchoVerifier,
+        marker_runs: std::sync::atomic::AtomicUsize,
+    }
+
+    impl PanicsOnMarker {
+        fn panic_on_the_marker(&self, proof: &[u8]) {
+            if proof == MARKER {
+                self.marker_runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                panic!("stand-in verifier: the check of the marker proof panics");
+            }
+        }
+
+        /// How often the check of the marker proof was run.
+        fn marker_runs(&self) -> usize {
+            self.marker_runs.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl ProofVerifier for PanicsOnMarker {
+        fn verify_spend(&self, proof: &[u8], expected: &hk_spend_circuit::SpendPublic) -> bool {
+            self.panic_on_the_marker(proof);
+            self.echo.verify_spend(proof, expected)
+        }
+        fn verify_mint(&self, proof: &[u8], expected: &hk_spend_circuit::MintPublic) -> bool {
+            self.panic_on_the_marker(proof);
+            self.echo.verify_mint(proof, expected)
+        }
+    }
+
+    /// A stand-in verifier whose first check panics, whatever the proof, and whose later
+    /// checks are answered by an `EchoVerifier`: a panic whose cause is not in the proof.
+    #[derive(Default)]
+    struct PanicsOnce {
+        echo: EchoVerifier,
+        panicked: std::sync::atomic::AtomicBool,
+    }
+
+    impl PanicsOnce {
+        fn panic_the_first_time(&self) {
+            if !self.panicked.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                panic!("stand-in verifier: the first check panics");
+            }
+        }
+    }
+
+    impl ProofVerifier for PanicsOnce {
+        fn verify_spend(&self, proof: &[u8], expected: &hk_spend_circuit::SpendPublic) -> bool {
+            self.panic_the_first_time();
+            self.echo.verify_spend(proof, expected)
+        }
+        fn verify_mint(&self, proof: &[u8], expected: &hk_spend_circuit::MintPublic) -> bool {
+            self.panic_the_first_time();
+            self.echo.verify_mint(proof, expected)
+        }
+    }
+
+    /// A shield of 5 by `sender` at `nonce` whose proof is `MARKER`.
+    fn marker_mint(sender: u8, nonce: u64) -> SignedTx {
+        let payload = Tx::MintToPool {
+            asset: ASSET,
+            value: 5,
+            commitment: H256([0x11; 32]),
+            proof: MARKER.to_vec(),
+            stealth_ct: vec![],
+        };
+        sign_at(sender, nonce, payload)
+    }
+
+    /// The node's app on a one-seat test genesis with `pool` wired as its proof verifier, and
+    /// `chain` as its chain, applied by the verifier `HkApp::new` gave the app's chain. The
+    /// caller makes the consensus key, on a large stack (hbs-lms builds its trees on stack
+    /// arrays).
+    fn app_with(op: &HkPriv, seed: [u8; 32], pool: Arc<dyn ProofVerifier>, chain: hk_state::State) -> HkApp {
+        let genesis = HkGenesis {
+            chain_start_time: 1,
+            validators: vec![GenesisValidator { root_pk: vec![7u8; 48], public_key: op.public(), voting_power: 1 }],
+            chain: None,
+            vk_pins: None,
+        };
+        let agg: AggVerifyFn = Arc::new(|_: &[u8], _: &[u8; 32]| false);
+        let verifiers = PoolVerifiers { pool, agg, spend_vk_hash: [0; 8], mint_vk_hash: [0; 8] };
+        let app = HkApp::new(
+            HkAddress::new([7; 20]),
+            &genesis,
+            seed,
+            op.clone(),
+            hk_consensus::SignRecord::in_memory(),
+            std::env::temp_dir(),
+            Default::default(),
+            Some(verifiers),
+        )
+        .expect("the test genesis starts an app");
+        let wired = app.chain.lock().unwrap().verifier.clone();
+        let mut chain = chain;
+        chain.verifier = wired;
+        *app.chain.lock().unwrap() = chain;
+        app
+    }
+
+    /// `txs` as the next block of the app's chain, committed as a decided block is: the
+    /// value is taken from a signed proposal, then `commit` is handed its certificate.
+    fn commit_block(app: &mut HkApp, txs: Vec<SignedTx>) {
+        let (height, parent_app_hash) = {
+            let chain = app.chain.lock().unwrap();
+            (HkHeight::new(chain.height + 1), chain.state_commitment().0)
+        };
+        app.current_height = height;
+        let batch = Batch { parent_app_hash, txs, rotations: vec![], agg_proof: vec![], set_changes: vec![] };
+        let value = HkValue::new(Bytes::from(batch.encode()));
+        let round = Round::new(0);
+        app.received_verified_proposal(height, round, Round::Nil, HkAddress::new([8; 20]), value.clone())
+            .expect("the block is one this node votes for");
+        let certificate: CommitCertificate<HkContext> =
+            CommitCertificate { height, round, value_id: value.id(), commit_signatures: vec![] };
+        app.commit(certificate, VoteExtensions::default()).expect("the decided block commits");
+    }
+
+    /// The commit of a decided block that carries a proof whose check panics, also when it is
+    /// run once more. The transaction is refused with the receipt of a proof that does not
+    /// verify, its fee comes back, the block's other transactions apply, the height is
+    /// committed, and the state is the one a proof that only fails leaves. A node that is
+    /// started again on the same home (`restore_from_store`: the snapshot, then the stored
+    /// block) applies the block behind the same guard and reaches that state too. The door
+    /// keeps the verifier as given. The next block's proofs reach the same verifier and are
+    /// answered as before.
+    /// Caught mutant: give the chain the verifier as it comes (`chain.verifier = v.pool`) and the
+    /// stand-in's panic leaves `commit`; answer `true` for a check that panics and account
+    /// 1's shield applies; answer `false` for every check after the first panic and block
+    /// 2's valid shield is refused; give the door the guarded verifier and its check answers;
+    /// leave the chain's verifier out of the restored state and the restored node refuses
+    /// the block's valid shield and counts no panic.
+    #[test]
+    fn a_proof_whose_check_panics_is_refused_like_one_that_does_not_verify_and_the_block_commits() {
+        let _one_at_a_time = COUNTER.lock().unwrap_or_else(|e| e.into_inner());
+        let on_a_large_stack = || {
+            let seed = [0x53u8; 32];
+            let op = HkPriv::from_seed(seed);
+            let stub = Arc::new(PanicsOnMarker::default());
+            let mut panics = app_with(&op, seed, stub.clone(), mini_chain_with_fee(3, 10));
+            // the same chain under a verifier for which the marker proof only does not verify
+            let mut fails = app_with(&op, seed, Arc::new(EchoVerifier::default()), mini_chain_with_fee(3, 10));
+            // and a node under the stand-in again, to be started on the home `panics` writes
+            let restart_stub = Arc::new(PanicsOnMarker::default());
+            let mut restarted = app_with(&op, seed, restart_stub.clone(), mini_chain_with_fee(3, 10));
+
+            // `panics` writes a home: a snapshot before block 1, then every block it commits
+            let home = std::env::temp_dir().join(format!("hk_proof_guard_home_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            let store = Arc::new(crate::store::NodeStore::open(&home).expect("a store in a fresh home"));
+            store.save_snapshot(&panics.make_snapshot()).expect("the snapshot is written");
+            panics.attach_store(store.clone());
+
+            let marker = marker_mint(1, 0);
+            let block1 = vec![marker.clone(), sign_at(2, 0, echo_mint_payload(7, 0x22)), transfer(3, 0)];
+            let before = proof_check_panics();
+            commit_block(&mut panics, block1.clone());
+            assert_eq!(proof_check_panics(), before + 1, "the check that panicked is counted, once");
+            assert_eq!(stub.marker_runs(), 2, "the check that panicked was run once more");
+            commit_block(&mut fails, block1);
+
+            // the start on that home: the snapshot, then block 1 from the block log
+            assert!(store.load_block(1).expect("the block log reads").is_some(), "block 1 is in the block log");
+            let before_restart = proof_check_panics();
+            restarted.restore_from_store(&store).expect("the home restores");
+            assert_eq!(
+                proof_check_panics(),
+                before_restart + 1,
+                "the check that panicked at the replay is counted, once"
+            );
+            assert_eq!(restart_stub.marker_runs(), 2, "at the replay too the check was run once more");
+            assert_eq!(restarted.chain.lock().unwrap().height, 1, "the stored block is applied");
+            assert!(!restarted.chain.is_poisoned(), "the panic ended below the chain lock at the replay too");
+
+            assert!(!panics.chain.is_poisoned(), "the panic ended below the chain lock");
+            assert_eq!(panics.current_height.as_u64(), 2, "the height is committed");
+            // the receipt is the one of a proof that does not verify, on all three
+            let refused = format!("rejected: {}", hk_state::StateError::PoolProofInvalid);
+            for app in [&panics, &fails, &restarted] {
+                assert_eq!(app.receipts.lock().unwrap().get(&txid(&marker)), Some(&refused));
+            }
+            let commitment = |app: &HkApp| app.chain.lock().unwrap().state_commitment().0;
+            assert_eq!(commitment(&panics), commitment(&fails), "the commit: as a proof that does not verify");
+            assert_eq!(commitment(&restarted), commitment(&fails), "the replay at start: the same");
+            {
+                let chain = panics.chain.lock().unwrap();
+                assert_eq!(chain.height, 1);
+                // refused: account 1 keeps its nonce, its balance and its fee
+                assert_eq!((chain.accounts[&acct(1)].nonce, chain.balance(&acct(1), &ASSET)), (0, 1_000));
+                assert_eq!(chain.balance(&acct(1), &hk_state::FEE_ASSET), 1_000);
+                // the block's other txs applied
+                assert_eq!((chain.accounts[&acct(2)].nonce, chain.balance(&acct(2), &ASSET)), (1, 993));
+                assert_eq!(chain.accounts[&acct(3)].nonce, 1);
+                assert_eq!(chain.shielded_of(&ASSET), 7);
+            }
+
+            // the door keeps the verifier it was given; the chain's is the guarded one
+            let door = panics.mempool.lock().unwrap().proof_verifier().expect("the door has a verifier");
+            let at_the_door = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::mempool::pool_proof_verifies(&*door, &marker)
+            }));
+            assert!(at_the_door.is_err(), "at the door the check gives no answer; the door's own boundary reads it");
+            let wired = panics.chain.lock().unwrap().verifier.clone();
+            assert!(!crate::mempool::pool_proof_verifies(&*wired, &marker), "behind the guard: does not verify");
+
+            // block 2: the same verifier checks the next proofs and answers each as before
+            let calls = stub.echo.calls();
+            let wrong = sign_at(
+                3,
+                1,
+                Tx::MintToPool {
+                    asset: ASSET,
+                    value: 3,
+                    commitment: H256([0x33; 32]),
+                    proof: vec![1, 2, 3],
+                    stealth_ct: vec![],
+                },
+            );
+            commit_block(&mut panics, vec![sign_at(1, 0, echo_mint_payload(5, 0x11)), wrong]);
+            assert_eq!(stub.echo.calls(), calls + 2, "both proofs reached the verifier that met the panic");
+            let chain = panics.chain.lock().unwrap();
+            assert_eq!((chain.height, chain.accounts[&acct(1)].nonce, chain.accounts[&acct(3)].nonce), (2, 1, 1));
+            assert_eq!(chain.shielded_of(&ASSET), 12);
+            let _ = std::fs::remove_dir_all(&home);
+        };
+        std::thread::Builder::new().stack_size(32 * 1024 * 1024).spawn(on_a_large_stack).unwrap().join().unwrap();
+    }
+
+    /// The guard alone: a check that panics is counted and run once more; when it panics
+    /// again the answer is `false`; the same guard then gives the verifier's own answers,
+    /// for a shield and for a spend. A check that panics once and answers when it is run
+    /// again is judged by that answer, whichever it is. Each such check is counted once.
+    /// Caught mutant: answer `true` when the check panics again; leave the count out; answer a
+    /// spend without the guard; answer `false` at the first panic without a second run; count
+    /// a check again when it panics again and the first count is one too high.
+    #[test]
+    fn the_guard_answers_as_the_verifier_does_and_false_with_a_count_when_the_check_panics() {
+        let _one_at_a_time = COUNTER.lock().unwrap_or_else(|e| e.into_inner());
+        let stub = Arc::new(PanicsOnMarker::default());
+        let guarded = guarded_proof_verifier(stub.clone());
+        let commitment = H256([0x44; 32]);
+        let expected = hk_state::expected_mint_public(&commitment, 9);
+        let good = bincode::serialize(&expected).expect("the public values encode");
+
+        let before = proof_check_panics();
+        assert!(!guarded.verify_mint(MARKER, &expected), "a check that panics twice is a proof that does not verify");
+        assert_eq!(proof_check_panics(), before + 1, "and it is counted, once");
+        assert_eq!(stub.marker_runs(), 2, "the check was run once more before the answer");
+
+        // a check that panics the first time and answers the second time: that answer
+        // stands, for a proof that verifies and for one that does not, and it is counted
+        for (proof, answer) in [(good.clone(), true), (vec![1, 2, 3], false)] {
+            let once = Arc::new(PanicsOnce::default());
+            let guarded_once = guarded_proof_verifier(once.clone());
+            let before = proof_check_panics();
+            assert_eq!(guarded_once.verify_mint(&proof, &expected), answer, "the answer of the second run");
+            assert_eq!(proof_check_panics(), before + 1, "the first run's panic is counted, once");
+            assert_eq!(once.echo.calls(), 1, "the second run reached the verifier");
+            // and from then on the verifier's own answers, with no further run
+            assert_eq!(guarded_once.verify_mint(&proof, &expected), answer);
+            assert_eq!(once.echo.calls(), 2);
+        }
+
+        // the same verifier, asked again: its own answers
+        assert!(guarded.verify_mint(&good, &expected));
+        assert!(!guarded.verify_mint(&[1, 2, 3], &expected));
+        assert_eq!(stub.echo.calls(), 2);
+
+        // a spend goes through the same guard
+        let spend_public = hk_state::expected_spend_public(
+            &H256([1; 32]),
+            &H256([2; 32]),
+            &H256([3; 32]),
+            &H256([4; 32]),
+            0,
+            &None,
+        );
+        assert!(!guarded.verify_spend(MARKER, &spend_public));
+        let good_spend = bincode::serialize(&spend_public).expect("the public values encode");
+        assert!(guarded.verify_spend(&good_spend, &spend_public));
     }
 }

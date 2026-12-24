@@ -12,12 +12,14 @@ use async_trait::async_trait;
 use bytes::Bytes;
 
 use malachitebft_core_types::{
-    SignedExtension, SignedMessage, SignedProposal, SignedProposalPart, SignedVote,
+    NilOrVal, Round, SignedExtension, SignedMessage, SignedProposal, SignedProposalPart, SignedVote,
+    VoteType,
 };
 use malachitebft_signing::{Error, SigningProvider, VerificationResult};
 
 use crate::context::{HkAddress, HkContext, HkProposal, HkProposalPart, HkValueId, HkVote};
 use crate::hashsig_scheme::{self, HkPriv, HkPub, HkSig};
+use crate::sign_record::{self, SignRecord, Step};
 
 /// Rate limiter for the exhaustion error log (a stuck round retries signing forever;
 /// one screaming line per attempt would drown the journal).
@@ -40,11 +42,33 @@ enum SignedItem {
     Proposal { round: i64, pol_round: i64, value_id: HkValueId, value_len: u64, proposer: HkAddress },
 }
 
+impl SignedItem {
+    /// v0.19.14: the item's name in the sign record (`sign_record::item_digest`). A vote's
+    /// sign-bytes carry its height, round, type, value and signer; a proposal is named by its
+    /// height and the fields above.
+    fn digest(&self, height: u64) -> [u8; 32] {
+        match self {
+            SignedItem::Vote(bytes) => sign_record::item_digest(1, &[bytes]),
+            SignedItem::Proposal { round, pol_round, value_id, value_len, proposer } => sign_record::item_digest(
+                0,
+                &[
+                    &height.to_le_bytes()[..],
+                    &round.to_le_bytes()[..],
+                    &pol_round.to_le_bytes()[..],
+                    &value_id.as_bytes()[..],
+                    &value_len.to_le_bytes()[..],
+                    &proposer.as_bytes()[..],
+                ],
+            ),
+        }
+    }
+}
+
 /// v0.19.13: the signatures this provider made at the newest height it has signed for, by what
 /// they were made over. A request to sign the same item at that height again is answered with
 /// the kept signature, so no further one-time leaf is spent on it. A request for a later height
-/// empties the store; a request for an earlier one is signed without it. At most
-/// `SIGNED_AT_HEIGHT_MAX` entries.
+/// empties the store; a request for an earlier one is not answered from it (and, v0.19.14, is
+/// not signed at all: the sign record refuses it first). At most `SIGNED_AT_HEIGHT_MAX` entries.
 ///
 /// The store belongs to the operational key that made its signatures. What this provider can
 /// read of the live key is its position (`HkPriv::used`: the signatures the live tree has
@@ -123,11 +147,28 @@ pub struct HkSigningProvider {
     /// v0.19.13: the signatures of the newest height signed for, kept for reuse
     /// (`SignedAtHeight`). Behind a lock: the provider is shared.
     signed: Mutex<SignedAtHeight>,
+    /// v0.19.14: the record of what this seat has signed (`crate::sign_record`), asked before
+    /// every vote and proposal signature. A node's provider shares its seat's durable record
+    /// (`with_record`); a provider built with `new` has a record of its own, in memory.
+    record: SignRecord,
 }
 
 impl HkSigningProvider {
+    /// A provider with a sign record of its own, kept in memory: the rules of the record
+    /// hold for the life of this provider.
     pub fn new(private_key: HkPriv) -> Self {
-        Self { private_key, signed: Mutex::new(SignedAtHeight::new()) }
+        Self::with_record(private_key, SignRecord::in_memory())
+    }
+
+    /// v0.19.14: a provider that asks `record` before it signs a vote or a proposal. The node
+    /// hands the engine a provider on its seat's durable record (`SignRecord::open`).
+    pub fn with_record(private_key: HkPriv, record: SignRecord) -> Self {
+        Self { private_key, signed: Mutex::new(SignedAtHeight::new()), record }
+    }
+
+    /// The sign record this provider asks.
+    pub fn record(&self) -> &SignRecord {
+        &self.record
     }
 
     pub fn private_key(&self) -> &HkPriv {
@@ -184,14 +225,29 @@ impl HkSigningProvider {
     /// the live key before it answers: a live key that does not stand where this provider left
     /// it empties the store first, so what is answered was made by the tree the handle holds.
     /// The store's lock is held across the signing, so two identical requests give one
-    /// signature. A request that cannot be signed keeps nothing.
+    /// signature. A request that cannot be signed keeps no signature.
+    ///
+    /// v0.19.14: the sign record is asked first (`SignRecord::admit`), with the item's place
+    /// (`round`, `step`) and whether it is a precommit for a value (`lock`). An item the record
+    /// does not allow is not signed and not answered from the store: the request ends in an
+    /// error and no leaf is spent. An item it allows is in the record's file before the
+    /// signature is made, and keeps its place there also when the signing then fails (a tree
+    /// that is used up): the seat signs only that same item there later.
     fn sign_once(
         &self,
         height: u64,
+        (round, step, lock): (Round, Step, bool),
         item: SignedItem,
         sign_bytes: impl FnOnce() -> Bytes,
     ) -> Result<HkSig, Error> {
         let mut signed = self.signed.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(round) = u32::try_from(round.as_i64()) else {
+            tracing::error!(height, "refusing to sign a vote or a proposal that names no round");
+            return Err(Error::new());
+        };
+        if self.record.admit(height, round, step, lock, item.digest(height)).is_err() {
+            return Err(Error::new());
+        }
         signed.follow_key(self.private_key.used());
         if let Some(sig) = signed.kept(height, &item) {
             return Ok(sig);
@@ -214,7 +270,12 @@ impl SigningProvider<HkContext> for HkSigningProvider {
         // then (`sign_once`): the same sign-bytes, the same signature, one leaf.
         let bytes = vote.to_sign_bytes();
         let item = SignedItem::Vote(bytes.to_vec());
-        let signature = self.sign_once(vote.height.as_u64(), item, move || bytes)?;
+        // v0.19.14: the vote's place in the sign record; a precommit for a value is a lock.
+        let (step, lock) = match vote.typ {
+            VoteType::Prevote => (Step::Prevote, false),
+            VoteType::Precommit => (Step::Precommit, matches!(vote.value, NilOrVal::Val(_))),
+        };
+        let signature = self.sign_once(vote.height.as_u64(), (vote.round, step, lock), item, move || bytes)?;
         Ok(SignedVote::new(vote, signature))
     }
 
@@ -254,7 +315,8 @@ impl SigningProvider<HkContext> for HkSigningProvider {
             value_len: proposal.value.txs.len() as u64,
             proposer: proposal.validator_address,
         };
-        let signature = self.sign_once(proposal.height.as_u64(), item, || proposal.to_sign_bytes())?;
+        let place = (proposal.round, Step::Proposal, false);
+        let signature = self.sign_once(proposal.height.as_u64(), place, item, || proposal.to_sign_bytes())?;
         Ok(SignedProposal::new(proposal, signature))
     }
 
@@ -350,7 +412,6 @@ mod tests {
     use crate::context::HkHeight;
     use crate::hashsig_scheme::address_of;
     use hk_crypto::hashsig::CONSENSUS_SIG_LEN;
-    use malachitebft_core_types::{NilOrVal, Round};
 
     /// hbs-lms works on large stack arrays: the node runs verification on 32 MiB stacks
     /// (tokio workers, the rayon pool), and so do these tests.
@@ -412,10 +473,11 @@ mod tests {
                 assert_eq!(verdicts, vec![true, false, false, false, false, false, false, true]);
 
                 // Proposal, part and extension verification share the same verifier: each
-                // verifies its own real signature and refuses every malformed one.
+                // verifies its own real signature and refuses every malformed one. (The
+                // proposal is for the next round: this provider has voted in round 0.)
                 let proposal = HkProposal::new(
                     HkHeight::new(7),
-                    Round::new(0),
+                    Round::new(1),
                     crate::HkValue::new(Bytes::from_static(b"txs")),
                     Round::Nil,
                     addr,
@@ -555,9 +617,9 @@ mod tests {
 
     /// v0.19.13: a vote or a proposal this provider has signed at a height is signed once. The
     /// same request again is answered with the same signature, which verifies, and no further
-    /// one-time leaf is spent; a different vote, and the same value proposed in another round,
-    /// are signed on a leaf of their own. Caught mutant: sign every request anew and the second request
-    /// spends a second leaf.
+    /// one-time leaf is spent; the next step of the round, and the same value proposed in a
+    /// later round, are signed on a leaf of their own. Caught mutant: sign every request anew
+    /// and the second request spends a second leaf.
     #[test]
     fn a_request_signed_before_at_this_height_gets_the_same_signature_and_spends_no_leaf() {
         on_big_stack(|| {
@@ -569,39 +631,39 @@ mod tests {
                 let provider = HkSigningProvider::new(sk);
                 let start = provider.private_key().remaining();
 
-                let prevote = HkVote::new_prevote(HkHeight::new(7), Round::new(0), NilOrVal::Nil, addr);
-                let first = provider.sign_vote(prevote.clone()).await.expect("sign");
-                assert_eq!(provider.private_key().remaining(), start - 1);
-                let again = provider.sign_vote(prevote.clone()).await.expect("sign again");
-                assert_eq!(again.signature, first.signature, "the same signature");
-                assert_eq!(provider.private_key().remaining(), start - 1, "and no further leaf");
-                assert!(provider
-                    .verify_signed_vote(&prevote, &again.signature, &pk)
-                    .await
-                    .unwrap()
-                    .is_valid());
-
-                // Another vote of the same height and round has a leaf of its own.
-                let precommit = HkVote::new_precommit(HkHeight::new(7), Round::new(0), NilOrVal::Nil, addr);
-                let other = provider.sign_vote(precommit.clone()).await.expect("sign");
-                assert_ne!(other.signature, first.signature);
-                assert_eq!(provider.private_key().remaining(), start - 2);
-                assert!(provider
-                    .verify_signed_vote(&precommit, &other.signature, &pk)
-                    .await
-                    .unwrap()
-                    .is_valid());
-
-                // A proposal is signed once too, and the kept signature verifies.
+                // A proposal is signed once, and the kept signature verifies.
                 let value = crate::HkValue::new(Bytes::from_static(b"txs"));
                 let proposal =
                     HkProposal::new(HkHeight::new(7), Round::new(0), value.clone(), Round::Nil, addr);
                 let p1 = provider.sign_proposal(proposal.clone()).await.expect("sign proposal");
                 let p2 = provider.sign_proposal(proposal.clone()).await.expect("sign proposal again");
                 assert_eq!(p2.signature, p1.signature);
-                assert_eq!(provider.private_key().remaining(), start - 3);
+                assert_eq!(provider.private_key().remaining(), start - 1);
                 assert!(provider
                     .verify_signed_proposal(&proposal, &p2.signature, &pk)
+                    .await
+                    .unwrap()
+                    .is_valid());
+
+                let prevote = HkVote::new_prevote(HkHeight::new(7), Round::new(0), NilOrVal::Nil, addr);
+                let first = provider.sign_vote(prevote.clone()).await.expect("sign");
+                assert_eq!(provider.private_key().remaining(), start - 2);
+                let again = provider.sign_vote(prevote.clone()).await.expect("sign again");
+                assert_eq!(again.signature, first.signature, "the same signature");
+                assert_eq!(provider.private_key().remaining(), start - 2, "and no further leaf");
+                assert!(provider
+                    .verify_signed_vote(&prevote, &again.signature, &pk)
+                    .await
+                    .unwrap()
+                    .is_valid());
+
+                // The next step of the same round has a leaf of its own.
+                let precommit = HkVote::new_precommit(HkHeight::new(7), Round::new(0), NilOrVal::Nil, addr);
+                let other = provider.sign_vote(precommit.clone()).await.expect("sign");
+                assert_ne!(other.signature, first.signature);
+                assert_eq!(provider.private_key().remaining(), start - 3);
+                assert!(provider
+                    .verify_signed_vote(&precommit, &other.signature, &pk)
                     .await
                     .unwrap()
                     .is_valid());
@@ -616,13 +678,20 @@ mod tests {
                     .await
                     .unwrap()
                     .is_valid());
+
+                // What was signed earlier in the height is still answered, without a leaf.
+                let p4 = provider.sign_proposal(proposal.clone()).await.expect("the kept proposal");
+                assert_eq!(p4.signature, p1.signature);
+                assert_eq!(provider.private_key().remaining(), start - 4);
             });
         });
     }
 
-    /// v0.19.13: the signatures kept for reuse are those of the newest height signed for. A
-    /// request for a later height empties the store, so a request of the earlier height is then
-    /// signed anew, and the newer height's signatures stay kept through it.
+    /// v0.19.13: the signatures kept for reuse are those of the newest height signed for.
+    /// v0.19.14: a request of an earlier height is not signed at all and spends no leaf, and
+    /// the newer height's signatures stay kept through it.
+    /// Caught mutant: take the sign record out of `sign_once` and the two `is_err` assertions
+    /// that follow fail.
     #[test]
     fn signatures_are_kept_for_the_newest_height_signed_for() {
         on_big_stack(|| {
@@ -636,7 +705,7 @@ mod tests {
 
                 let at_seven = HkVote::new_prevote(HkHeight::new(7), Round::new(0), NilOrVal::Nil, addr);
                 let at_eight = HkVote::new_prevote(HkHeight::new(8), Round::new(0), NilOrVal::Nil, addr);
-                let seven = provider.sign_vote(at_seven.clone()).await.expect("sign");
+                provider.sign_vote(at_seven.clone()).await.expect("sign");
                 let eight = provider.sign_vote(at_eight.clone()).await.expect("sign");
                 assert_eq!(provider.private_key().remaining(), start - 2);
 
@@ -645,20 +714,23 @@ mod tests {
                 assert_eq!(eight_again.signature, eight.signature);
                 assert_eq!(provider.private_key().remaining(), start - 2);
 
-                // The earlier height's is not: it is signed anew, and that signature verifies.
-                let seven_again = provider.sign_vote(at_seven.clone()).await.expect("sign");
-                assert_ne!(seven_again.signature, seven.signature);
-                assert_eq!(provider.private_key().remaining(), start - 3);
-                assert!(provider
-                    .verify_signed_vote(&at_seven, &seven_again.signature, &pk)
-                    .await
-                    .unwrap()
-                    .is_valid());
+                // The earlier height is behind this seat: the vote it signed there is not
+                // signed again, and no other vote is signed there either.
+                assert!(provider.sign_vote(at_seven.clone()).await.is_err());
+                let other_at_seven =
+                    HkVote::new_precommit(HkHeight::new(7), Round::new(3), NilOrVal::Nil, addr);
+                assert!(provider.sign_vote(other_at_seven).await.is_err());
+                assert_eq!(provider.private_key().remaining(), start - 2, "no leaf is spent on a refusal");
 
                 // And the newer height's signatures are kept as they were.
                 let eight_once_more = provider.sign_vote(at_eight.clone()).await.expect("sign");
                 assert_eq!(eight_once_more.signature, eight.signature);
-                assert_eq!(provider.private_key().remaining(), start - 3);
+                assert_eq!(provider.private_key().remaining(), start - 2);
+                assert!(provider
+                    .verify_signed_vote(&at_eight, &eight_once_more.signature, &pk)
+                    .await
+                    .unwrap()
+                    .is_valid());
             });
         });
     }
@@ -800,14 +872,17 @@ mod tests {
                 let at_seven = HkVote::new_prevote(HkHeight::new(7), Round::new(0), NilOrVal::Nil, addr);
                 assert!(provider.sign_vote(at_seven.clone()).await.is_err());
                 assert!(provider.sign_vote(at_seven.clone()).await.is_err(), "and the same request again");
+                // A proposal of the next round (this provider was asked for a vote in round
+                // 0): the record allows it, and the used-up tree cannot sign it.
                 let proposal = HkProposal::new(
                     HkHeight::new(7),
-                    Round::new(0),
+                    Round::new(1),
                     crate::HkValue::new(Bytes::from_static(b"txs")),
                     Round::Nil,
                     addr,
                 );
                 assert!(provider.sign_proposal(proposal).await.is_err());
+                assert_eq!(provider.record().stands_at(), (7, 2), "both requests have their place in the record");
                 {
                     let store = provider.signed.lock().unwrap();
                     assert!(store.sigs.is_empty() && store.order.is_empty(), "nothing is kept");
@@ -831,13 +906,16 @@ mod tests {
         });
     }
 
-    /// v0.19.13: proposals that differ in one field are different proposals. Through the
-    /// provider, another round, another proof-of-lock round, another value of the same length
-    /// and another proposer each get a signature and a leaf of their own, and each is kept
-    /// beside the others. A value of another length has another id, so the length alone is told
-    /// apart at the store's item, where each of the five fields alone makes another item.
+    /// v0.19.13: proposals that differ in one field are different proposals: at the store's
+    /// item each of the five fields alone makes another item. v0.19.14: a seat signs one
+    /// proposal in a round, so through the provider a second proposal for a round it has
+    /// proposed in (another proof-of-lock round, another value, another proposer) is not
+    /// signed and spends no leaf, while the proposal of a later round is signed on a leaf of
+    /// its own and both signed ones are kept.
+    /// Caught mutant: name a proposal in the sign record by its round alone and the three
+    /// `is_err` assertions fail.
     #[test]
-    fn proposals_that_differ_in_one_field_are_signed_each_on_a_leaf_of_its_own() {
+    fn a_second_proposal_in_a_round_is_not_signed_and_a_later_round_is() {
         on_big_stack(|| {
             let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
             rt.block_on(async {
@@ -853,40 +931,38 @@ mod tests {
                 let value = crate::HkValue::new(Bytes::from_static(b"txs"));
                 let same_len = crate::HkValue::new(Bytes::from_static(b"TXS"));
                 let base = HkProposal::new(height, Round::new(1), value.clone(), Round::new(0), addr);
-                let variants = [
-                    HkProposal::new(height, Round::new(2), value.clone(), Round::new(0), addr),
+                let same_round = [
                     HkProposal::new(height, Round::new(1), value.clone(), Round::Nil, addr),
                     HkProposal::new(height, Round::new(1), same_len, Round::new(0), addr),
                     HkProposal::new(height, Round::new(1), value.clone(), Round::new(0), other_addr),
                 ];
+                let later = HkProposal::new(height, Round::new(2), value.clone(), Round::new(0), addr);
 
                 let first = provider.sign_proposal(base.clone()).await.expect("sign");
-                let mut made = vec![first.signature];
-                for (i, proposal) in variants.iter().enumerate() {
-                    let signed = provider.sign_proposal(proposal.clone()).await.expect("sign");
-                    assert!(!made.contains(&signed.signature), "variant {i}: a signature of its own");
-                    assert!(provider
-                        .verify_signed_proposal(proposal, &signed.signature, &pk)
-                        .await
-                        .unwrap()
-                        .is_valid());
-                    made.push(signed.signature);
-                    assert_eq!(
-                        provider.private_key().remaining(),
-                        start - 2 - i as u64,
-                        "variant {i}: a leaf of its own"
+                assert_eq!(provider.private_key().remaining(), start - 1);
+                for (i, proposal) in same_round.iter().enumerate() {
+                    assert!(
+                        provider.sign_proposal(proposal.clone()).await.is_err(),
+                        "variant {i}: a second proposal of the round is not signed"
                     );
+                    assert_eq!(provider.private_key().remaining(), start - 1, "variant {i}: no leaf is spent");
                 }
 
-                // Each is kept beside the others: asked again, each gets its signature back.
-                let spent = provider.private_key().remaining();
+                let second = provider.sign_proposal(later.clone()).await.expect("the later round is signed");
+                assert_ne!(second.signature, first.signature);
+                assert!(provider
+                    .verify_signed_proposal(&later, &second.signature, &pk)
+                    .await
+                    .unwrap()
+                    .is_valid());
+                assert_eq!(provider.private_key().remaining(), start - 2);
+
+                // Both are kept: asked again, each gets its signature back and no leaf is spent.
                 let again = provider.sign_proposal(base.clone()).await.expect("sign");
-                assert_eq!(again.signature, made[0]);
-                for (i, proposal) in variants.iter().enumerate() {
-                    let again = provider.sign_proposal(proposal.clone()).await.expect("sign");
-                    assert_eq!(again.signature, made[i + 1]);
-                }
-                assert_eq!(provider.private_key().remaining(), spent);
+                assert_eq!(again.signature, first.signature);
+                let again = provider.sign_proposal(later.clone()).await.expect("sign");
+                assert_eq!(again.signature, second.signature);
+                assert_eq!(provider.private_key().remaining(), start - 2);
             });
         });
 
@@ -912,5 +988,147 @@ mod tests {
         for (i, other) in others.iter().enumerate() {
             assert!(store.kept(0, other).is_none(), "item {i} differs in one field");
         }
+    }
+
+    /// v0.19.14: a seat signs one vote of a type in a round. A second, different vote for a
+    /// round and type this provider has signed in is not signed, whatever the vote says, and
+    /// spends no leaf; neither is a vote for a round it has moved past. The votes it did sign
+    /// are still answered.
+    /// Caught mutant: take `record.admit` out of `sign_once` and the first `is_err` assertion
+    /// fails.
+    #[test]
+    fn a_second_vote_in_a_round_and_step_is_not_signed() {
+        on_big_stack(|| {
+            let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            rt.block_on(async {
+                let sk = HkPriv::from_seed([33u8; 32]);
+                let pk = sk.public();
+                let addr = address_of(&pk);
+                let provider = HkSigningProvider::new(sk);
+                let start = provider.private_key().remaining();
+                let h = HkHeight::new(9);
+                let v = crate::HkValue::new(Bytes::from_static(b"V")).id();
+                let w = crate::HkValue::new(Bytes::from_static(b"W")).id();
+
+                let prevote_v = HkVote::new_prevote(h, Round::new(0), NilOrVal::Val(v), addr);
+                let signed = provider.sign_vote(prevote_v.clone()).await.expect("the first prevote");
+                assert!(provider.sign_vote(HkVote::new_prevote(h, Round::new(0), NilOrVal::Nil, addr)).await.is_err());
+                assert!(provider
+                    .sign_vote(HkVote::new_prevote(h, Round::new(0), NilOrVal::Val(w), addr))
+                    .await
+                    .is_err());
+                let precommit_v = HkVote::new_precommit(h, Round::new(0), NilOrVal::Val(v), addr);
+                provider.sign_vote(precommit_v.clone()).await.expect("the precommit of the round");
+                assert!(provider
+                    .sign_vote(HkVote::new_precommit(h, Round::new(0), NilOrVal::Nil, addr))
+                    .await
+                    .is_err());
+                assert_eq!(provider.private_key().remaining(), start - 2, "the refusals spent no leaf");
+
+                // Round 2 is entered; round 1, passed over, gets no vote any more.
+                provider
+                    .sign_vote(HkVote::new_prevote(h, Round::new(2), NilOrVal::Nil, addr))
+                    .await
+                    .expect("a later round");
+                assert!(provider
+                    .sign_vote(HkVote::new_prevote(h, Round::new(1), NilOrVal::Nil, addr))
+                    .await
+                    .is_err());
+                assert_eq!(provider.private_key().remaining(), start - 3);
+
+                // The first prevote is still answered, with the signature made then.
+                let again = provider.sign_vote(prevote_v.clone()).await.expect("the same vote");
+                assert_eq!(again.signature, signed.signature);
+                assert!(provider.verify_signed_vote(&prevote_v, &again.signature, &pk).await.unwrap().is_valid());
+                assert_eq!(provider.private_key().remaining(), start - 3);
+            });
+        });
+    }
+
+    /// v0.19.14: the record outlives the provider. A second provider on the same record file
+    /// (a node that was stopped and started) signs the vote the first one signed, on a leaf of
+    /// its own, and no other vote for that round and type; it holds a precommit for a value
+    /// until it has signed that precommit again; and a height the node decided is behind it
+    /// for good.
+    /// Caught mutant: build the second provider with `new` and its first `is_err` assertion
+    /// fails.
+    #[test]
+    fn a_provider_started_again_holds_to_what_the_seat_signed() {
+        on_big_stack(|| {
+            let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            rt.block_on(async {
+                let home = TempHome::new("sign-record");
+                let seat = sign_record::seat_id(&[1u8; 32], b"seat");
+                let h = HkHeight::new(21);
+                let v = crate::HkValue::new(Bytes::from_static(b"V")).id();
+                let key = || HkPriv::from_seed([34u8; 32]).into_persistent(home.file("consensus_state.bin"));
+                let record = || SignRecord::open(home.file("sign_record.bin"), seat).expect("the record opens");
+
+                let first = HkSigningProvider::with_record(key(), record());
+                let pk = first.private_key().public();
+                let addr = address_of(&pk);
+                let prevote = HkVote::new_prevote(h, Round::new(0), NilOrVal::Val(v), addr);
+                let precommit = HkVote::new_precommit(h, Round::new(0), NilOrVal::Val(v), addr);
+                let s1 = first.sign_vote(prevote.clone()).await.expect("sign");
+                first.sign_vote(precommit.clone()).await.expect("sign");
+                drop(first);
+
+                // The node is started again and remembers nothing of the height.
+                let second = HkSigningProvider::with_record(key(), record());
+                let left = second.private_key().remaining();
+                assert!(second.sign_vote(HkVote::new_prevote(h, Round::new(0), NilOrVal::Nil, addr)).await.is_err());
+                assert!(second.sign_vote(HkVote::new_precommit(h, Round::new(0), NilOrVal::Nil, addr)).await.is_err());
+                // A new round is not entered while the precommit for V is not rebuilt.
+                let next_round = HkVote::new_prevote(h, Round::new(1), NilOrVal::Nil, addr);
+                assert!(second.sign_vote(next_round.clone()).await.is_err());
+                assert_eq!(second.private_key().remaining(), left, "the refusals spent no leaf");
+
+                // Rebuilding the height signs the same votes again, each on a new leaf.
+                let s2 = second.sign_vote(prevote.clone()).await.expect("the same prevote");
+                assert_ne!(s2.signature, s1.signature, "a new leaf: the first signature was not kept in memory");
+                assert!(second.verify_signed_vote(&prevote, &s2.signature, &pk).await.unwrap().is_valid());
+                assert!(second.sign_vote(next_round.clone()).await.is_err(), "the lock is still not rebuilt");
+                second.sign_vote(precommit.clone()).await.expect("the same precommit");
+                second.sign_vote(next_round.clone()).await.expect("now the height goes on");
+                assert_eq!(second.private_key().remaining(), left - 3);
+
+                // The height is decided: nothing more is signed for it, by this provider or the next.
+                second.record().close_height(h.as_u64());
+                assert!(second.sign_vote(prevote.clone()).await.is_err());
+                drop(second);
+                let third = HkSigningProvider::with_record(key(), record());
+                assert!(third.sign_vote(prevote.clone()).await.is_err());
+                assert!(third.sign_vote(HkVote::new_prevote(h, Round::new(5), NilOrVal::Nil, addr)).await.is_err());
+                third
+                    .sign_vote(HkVote::new_prevote(HkHeight::new(22), Round::new(0), NilOrVal::Nil, addr))
+                    .await
+                    .expect("the next height is signed");
+            });
+        });
+    }
+
+    /// v0.19.14: a vote or a proposal that names no round is not signed.
+    #[test]
+    fn a_message_without_a_round_is_not_signed() {
+        on_big_stack(|| {
+            let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            rt.block_on(async {
+                let sk = HkPriv::from_seed([35u8; 32]);
+                let addr = address_of(&sk.public());
+                let provider = HkSigningProvider::new(sk);
+                let start = provider.private_key().remaining();
+                let vote = HkVote::new_prevote(HkHeight::new(3), Round::Nil, NilOrVal::Nil, addr);
+                assert!(provider.sign_vote(vote).await.is_err());
+                let proposal = HkProposal::new(
+                    HkHeight::new(3),
+                    Round::Nil,
+                    crate::HkValue::new(Bytes::from_static(b"txs")),
+                    Round::Nil,
+                    addr,
+                );
+                assert!(provider.sign_proposal(proposal).await.is_err());
+                assert_eq!(provider.private_key().remaining(), start);
+            });
+        });
     }
 }

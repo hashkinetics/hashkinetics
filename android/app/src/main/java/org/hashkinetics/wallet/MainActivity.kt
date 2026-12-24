@@ -356,7 +356,7 @@ private fun ShieldedTab(vm: WalletVm) {
         if (!a.poolEligible) {
             Hint("${a.symbol} is not pool-eligible on this chain — it cannot be shielded. Pick another asset above.", Gold)
         } else {
-            Hint("Balances and counterparties in the ${a.symbol} pool are invisible on-chain; the fee is paid from the transparent ${vm.assets.first().symbol} balance. Proofs are made on the prover — a shielded operation takes a minute or two.")
+            Hint("Inside the ${a.symbol} pool the chain does not show balances, amounts or recipients; it shows your account, and the fee is paid from the transparent ${vm.assets.first().symbol} balance. Proofs are made on the prover — a shielded operation takes a minute or two. The chain's STARK proofs are not zero-knowledge (SP1's documentation), so a proof can reveal some information about the transaction it proves.")
         }
         val hidden = vm.notes.filter { !it.spent }.fold(0UL) { acc, n -> acc + n.valueMicro }
         Row(verticalAlignment = Alignment.Bottom) {

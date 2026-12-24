@@ -55,6 +55,16 @@ libp2p-gossipsub = { path = "../vendor/external/rust-libp2p-gossipsub" }
 # v0.19.13: quick-protobuf 0.8.1 from crates.io, vendored with changes marked HK v0.19.13
 # (vendor/external/PINS.md).
 quick-protobuf = { path = "../vendor/external/quick-protobuf" }
+# v0.19.14: seven SP1 crates at 6.4.0 from crates.io, vendored with the input-length checks of
+# upstream sp1 commit e7c4a85c (released in 6.8.1); each change is marked HK (v0.19.14)
+# (vendor/external/PINS.md).
+slop-tensor = { path = "../vendor/external/slop-tensor" }
+slop-jagged = { path = "../vendor/external/slop-jagged" }
+slop-basefold = { path = "../vendor/external/slop-basefold" }
+slop-merkle-tree = { path = "../vendor/external/slop-merkle-tree" }
+slop-stacked = { path = "../vendor/external/slop-stacked" }
+sp1-hypercube = { path = "../vendor/external/sp1-hypercube" }
+sp1-verifier = { path = "../vendor/external/sp1-verifier" }
 
 [profile.release]
 lto = "thin"

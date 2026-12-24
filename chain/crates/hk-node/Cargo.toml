@@ -3,6 +3,8 @@ name = "hk-node"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+# v0.19.14: the home lock in `node.rs` uses `std::fs::File::try_lock` (stable since Rust 1.89).
+rust-version = "1.89"
 
 [[bin]]
 name = "hk-node"

@@ -457,7 +457,7 @@ pub fn run(args: &[String]) -> Result<()> {
                 stealth_ct: ct,
             })?;
             if crate::demo::wait_tx(&base, "shield committed", &txid, || balance_of(&base, &s.id, &asset) == my0 - amt) {
-                println!("✓ {} shielded. It is now invisible — run `wallet scan` to see it as yours.", dollars(amt));
+                println!("✓ {} shielded. It is a note in the pool — run `wallet scan` to see it as yours.", dollars(amt));
             }
             Ok(())
         }
@@ -554,8 +554,8 @@ pub fn run(args: &[String]) -> Result<()> {
                 stealth_ct2: change_ct,
             })?;
             if crate::demo::wait_tx(&base, "stealth payment committed", &txid, || nullifier_spent(&base, &nf, &asset)) {
-                println!("✓ {} sent, fully shielded. The chain saw one nullifier and two commitments —", dollars(amt));
-                println!("  who paid whom: invisible. The recipient discovers it by scanning.");
+                println!("✓ {} sent, fully shielded. The chain saw one nullifier, two commitments and a proof —", dollars(amt));
+                println!("  your account is public; the amount, the recipient and the memo are not on the chain in the clear. The chain's STARK proofs are not zero-knowledge (SP1's documentation), so a proof can reveal some information about the transaction it proves. The recipient discovers it by scanning.");
                 println!("  ({} change returned to you; keep wallet.json — it holds your disclosure capability.)", dollars(change_v));
             }
             Ok(())

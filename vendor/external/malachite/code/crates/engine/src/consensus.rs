@@ -991,6 +991,12 @@ where
             }
 
             Effect::SignProposal(proposal, r) => {
+                // HK (v0.19.14): the log (WAL) is asked to flush before the signature is made, so
+                // that after a flush that succeeds everything this node has written to its log
+                // is on disk before it signs. A flush that fails is logged and the signature is
+                // made. While the log is being read back at a start, no flush is done.
+                self.wal_flush(state.phase).await?;
+
                 let start = Instant::now();
 
                 let signed_proposal = self.signing_provider.sign_proposal(proposal).await?;
@@ -1003,6 +1009,10 @@ where
             }
 
             Effect::SignVote(vote, r) => {
+                // HK (v0.19.14): the log (WAL) is asked to flush before the vote is signed, as
+                // for a proposal above.
+                self.wal_flush(state.phase).await?;
+
                 let start = Instant::now();
 
                 let signed_vote = self.signing_provider.sign_vote(vote).await?;

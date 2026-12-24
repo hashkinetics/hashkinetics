@@ -3,8 +3,8 @@
 //! **Statement v2 (WOTS).** One crate, compiled inside every zkVM guest (SP1 / RISC Zero /
 //! OpenVM). The guest reads a [`SpendWitness`], calls [`run`], and commits the returned
 //! [`SpendPublic`]; the proof attests "I know a witness such that `run(witness)` produced
-//! these public outputs" — a valid shielded spend — without revealing amounts, keys, or
-//! which note was spent.
+//! these public outputs" — a valid shielded spend. The chain's STARK proofs are not
+//! zero-knowledge (SP1's documentation), so a proof can reveal some information about the transaction it proves.
 //!
 //! The statement (single-input → single-output note):
 //!   1. input note commitment   cm_in = H(value ‖ owner ‖ rho ‖ rcm)
@@ -540,7 +540,7 @@ pub struct MintWitness {
 
 /// Public output of a mint: the commitment entering the tree and the transparent value it
 /// locks. The chain debits exactly `value`; the proof guarantees the commitment opens to
-/// exactly `value` (the inflation guard) while owner/rho/rcm stay hidden.
+/// exactly `value` (the inflation guard); owner/rho/rcm are witness inputs, not outputs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MintPublic {
     pub commitment: Hash,

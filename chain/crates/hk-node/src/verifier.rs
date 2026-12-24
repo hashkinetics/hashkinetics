@@ -13,7 +13,12 @@
 //! Either way the keys are checked against the genesis pins — a node on a pinned genesis
 //! needs no prover to verify (K6, v0.15.1).
 //!
-//! All raw-STARK: `client.verify` on core/compressed SP1 proofs — no pairing wraps (F1).
+//! F1: hk-prove makes SP1 proofs as raw STARKs, in core or compressed form, with no pairing
+//! wrap, and `client.verify` checks them here. The closures below decode a proof and hand
+//! it to the client; a proof that does not decode, or does not verify, answers false. When
+//! a transaction carries the proof, block apply then refuses that transaction (its receipt
+//! says `pool proof rejected`), gives its fee back and applies the rest of the block, and
+//! the RPC door refuses it before it enters the mempool.
 //!
 //! R11 (v0.17.0): the client is VERIFY-ONLY. Until v0.16.1 the node built the SDK's full
 //! `CpuProver` — the whole proving engine (recursion programs for every shard shape, the

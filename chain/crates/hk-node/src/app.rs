@@ -126,6 +126,9 @@ pub async fn run(state: &mut HkApp, channels: &mut Channels<HkContext>) -> eyre:
                 let decided_height = certificate.height;
                 let decided_value = certificate.value_id;
 
+                // v0.19.14: `commit` closes the height in this seat's sign record before it
+                // does anything else: the seat signs nothing more for a decided height,
+                // whether the commit below succeeds or the height is started again.
                 match state.commit(certificate, extensions) {
                     Ok(()) => {
                         state.note_decided();
@@ -144,9 +147,10 @@ pub async fn run(state: &mut HkApp, channels: &mut Channels<HkContext>) -> eyre:
                         // arrives, and does not serve the stored copy as its own proposal),
                         // and the height restarts after a wait that grows with each
                         // consecutive failure at this height, up to a cap
-                        // (`state::restart_wait`). The restart itself is unchanged: the node
-                        // stays in consensus, gets the value again through the sync arm if the
-                        // network holds to it, and tries the commit again.
+                        // (`state::restart_wait`). The node restarts the height, gets the
+                        // value again through the sync arm, and tries the commit again.
+                        // v0.19.14: it casts no vote and makes no proposal at this height
+                        // meanwhile (`commit` closed the sign record for it).
                         let (failures, wait) = state.note_commit_failed(decided_height, decided_value);
                         error!(
                             %e,

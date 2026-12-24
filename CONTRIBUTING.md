@@ -13,7 +13,7 @@ Thanks for being here. This is consensus software for money — the bar is hones
 2. **The honesty ledger is part of the product.** If your change opens a caveat (a known
    limit, an unproven path, a deferred hardening), it goes into the README's ledger in the
    same PR. If it closes one, celebrate it there too.
-3. **Doctrine F1 is not negotiable:** every signature that moves money is hash-based; ZK
+3. **Doctrine F1 is not negotiable:** every signature that moves money is hash-based; proof
    artifacts are raw STARKs — no pairing-based wraps, no lattice signatures near funds.
    ML-KEM is confidentiality-only. PRs that violate this are closed with a link to the
    whitepaper §doctrine.

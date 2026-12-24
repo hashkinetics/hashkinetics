@@ -270,22 +270,30 @@ where
                 // ensures all validators receive it, which is necessary for
                 // them to accept the re-proposed value.
                 if proposal.pol_round().is_defined() {
-                    // Broadcast the polka certificate at pol_round
-                    let Some(polka_certificate) =
-                        state.polka_certificate_at_round(proposal.pol_round())
-                    else {
-                        panic!(
-                            "Missing polka certificate for pol_round {}",
-                            proposal.pol_round()
-                        );
-                    };
-                    perform!(
-                        co,
-                        Effect::PublishLivenessMsg(
-                            LivenessMsg::PolkaCertificate(polka_certificate),
-                            Default::default()
-                        )
-                    );
+                    // Broadcast the polka certificate at pol_round.
+                    // HK (v0.19.14): the certificate of the re-proposed value itself, looked up
+                    // by round and value. A seat that does not hold it logs that and publishes
+                    // none; the proposal itself is already out.
+                    match state
+                        .polka_certificate_at_round(proposal.pol_round(), &proposal.value().id())
+                    {
+                        Some(polka_certificate) => {
+                            perform!(
+                                co,
+                                Effect::PublishLivenessMsg(
+                                    LivenessMsg::PolkaCertificate(polka_certificate),
+                                    Default::default()
+                                )
+                            );
+                        }
+                        None => {
+                            warn!(
+                                pol_round = %proposal.pol_round(),
+                                value = %proposal.value().id(),
+                                "No polka certificate held for the re-proposed value at its pol_round; none published"
+                            );
+                        }
+                    }
                 }
             }
 
@@ -339,22 +347,27 @@ where
                             );
                         }
 
-                        let Some(polka_certificate) =
-                            state.polka_certificate_at_round(vote.round())
-                        else {
-                            panic!(
-                                "Missing polka certificate for Precommit({:?}) at round {}",
-                                vote.value(),
-                                vote.round()
-                            );
-                        };
-                        perform!(
-                            co,
-                            Effect::PublishLivenessMsg(
-                                LivenessMsg::PolkaCertificate(polka_certificate),
-                                Default::default()
-                            )
-                        );
+                        // HK (v0.19.14): the certificate of the precommitted value itself (by
+                        // round and value); a seat that does not hold it says so and publishes
+                        // none.
+                        match state.polka_certificate_at_round(vote.round(), value_id) {
+                            Some(polka_certificate) => {
+                                perform!(
+                                    co,
+                                    Effect::PublishLivenessMsg(
+                                        LivenessMsg::PolkaCertificate(polka_certificate),
+                                        Default::default()
+                                    )
+                                );
+                            }
+                            None => {
+                                warn!(
+                                    round = %vote.round(),
+                                    value = %value_id,
+                                    "No polka certificate held for the precommitted value at its round; none published"
+                                );
+                            }
+                        }
                     }
                 }
             }

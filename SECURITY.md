@@ -56,6 +56,8 @@ value-bearing mainnet, and mainnet launches with value caps enforced by consensu
 lift is published with its reason. Do not deploy this to hold real value in the meantime. The full list of open
 caveats lives in the README's honesty ledger — we keep it current on purpose.
 
+**The shielded pool's proofs are not zero-knowledge.** The chain verifies raw SP1 STARK proofs, and SP1's security-model documentation states that these proofs are not zero-knowledge; only SP1's Groth16 and PLONK wraps are, and the chain does not use them because pairings are not post-quantum. A proof can therefore reveal some information about the transaction it proves.
+
 ## Bounties
 
 The Node Key sale contract (`HKNodeKey`) carries a bug bounty of up to 1 ETH today. A funded bug bounty for the chain, on the audit-freeze code, is planned alongside the audit campaign;

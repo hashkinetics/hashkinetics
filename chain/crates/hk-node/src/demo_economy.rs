@@ -2,7 +2,7 @@
 //!
 //!   One principal funds a fleet. Agents BUY (mandate spends), meter SERVICES at
 //!   machine speed (a PayWord channel settled by one 32-byte word), get PAID privately
-//!   (stealth payroll + a broker COMMISSION nobody can see), CONVERT private funds to
+//!   (stealth payroll + a broker COMMISSION the chain does not show), CONVERT private funds to
 //!   public money (an unshield), get REFUSED by consensus when the family budget runs
 //!   dry (the receipt), and DISCLOSE exactly one payment to an auditor — offline.
 //!   Ends with the full ledger: who earned what, what stayed hidden, what settled.
@@ -130,7 +130,7 @@ pub fn run(base: &str, prover: &str) -> eyre::Result<()> {
     }
     println!("        ✓ ONE 32-byte word settled 320 payments in ONE tx — DataVendor +$3.20.\n");
 
-    // ---- ACT 3 · THE PRIVATE SIDE: payroll + a commission nobody can see ------------
+    // ---- ACT 3 · THE PRIVATE SIDE: payroll + a commission the chain does not show ---
     println!("ACT 3 · The private side — ACME shields a $10 treasury");
     let t_note = treasury.self_note((10 * M) as u64, tag);
     let (mw, mp) = build_mint(&t_note);
@@ -179,7 +179,7 @@ pub fn run(base: &str, prover: &str) -> eyre::Result<()> {
         }
         t_cur = change;
     }
-    println!("        ✓ the chain recorded two nullifiers and four commitments. WHO got WHAT: invisible.\n");
+    println!("        ✓ the chain recorded two nullifiers and four commitments. WHO got WHAT: not on the chain in the clear.\n");
 
     // Discovery: each wallet finds its own money by scanning; nobody else can.
     println!("        The agents' wallets SCAN the pool (trial decapsulation):");

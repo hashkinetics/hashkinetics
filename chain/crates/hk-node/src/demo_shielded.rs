@@ -137,7 +137,7 @@ pub fn run(base: &str, prover: &str) -> eyre::Result<()> {
     }) {
         eyre::bail!("shielded payment not applied");
     }
-    println!("    ✓ committed. The chain saw: one nullifier, two commitments, fee 0. WHO PAID WHOM: invisible.\n");
+    println!("    ✓ committed. The chain saw: the submitting account, an anchor, one nullifier, two commitments, two encrypted note ciphertexts, a proof, fee 0. The amount and the recipient: not on the chain in the clear.\n");
 
     // ---- [3] BOB'S WALLET DISCOVERS THE NOTE ----------------------------------------
     println!("[3] Bob's wallet SCANS the pool (trial-decapsulation over every stealth ct)...");
@@ -237,7 +237,7 @@ pub fn run(base: &str, prover: &str) -> eyre::Result<()> {
     println!("  merchant transparent : {}", dollars(balance(base, &merchant.id)));
     println!("  pool                 : {}", pool_line(base));
     println!("  proof latencies      : mint {mint_ms} ms · pay-bob {pay_ms} ms · bob-spend {bob_ms} ms");
-    println!("\nThat's P2.1: a payment where the chain never learns who paid whom, the");
+    println!("\nThat's P2.1: a payment that put no amount or recipient on the chain in the clear, the");
     println!("recipient FOUND it by scanning, and only the recipient could spend it.\n");
     Ok(())
 }

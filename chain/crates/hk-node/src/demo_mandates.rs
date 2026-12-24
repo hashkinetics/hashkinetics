@@ -5,7 +5,7 @@
 //!   capped $20/$25/$20 ($65 promised > $45 real). Agents unshield to the merchant under
 //!   their mandates: a $20 ✓, b $20 ✓ — then c tries $10 and the ROOT ENVELOPE (only $5
 //!   left) refuses it with the iconic receipt `insufficient buffer at depth 1` — the
-//!   org's consensus-enforced cap holding over balances nobody can see. c's note
+//!   org's consensus-enforced cap holding over balances the chain cannot see. c's note
 //!   survives untouched (nothing half-applies).
 //!
 //! Run:  hk-node demo-mandates http://127.0.0.1:26000 http://127.0.0.1:9911

@@ -374,12 +374,20 @@ where
         }
     }
 
-    pub fn polka_certificate_at_round(&self, round: Round) -> Option<PolkaCertificate<Ctx>> {
-        // Get the polka certificate for the specified round if it exists
+    /// HK (v0.19.14): the polka certificate for `value_id` at `round`, if this node holds one.
+    /// A certificate stands for one value, so it is looked up by round AND value: what is
+    /// published beside a re-proposal or a precommit is the certificate of that very value.
+    pub fn polka_certificate_at_round(
+        &self,
+        round: Round,
+        value_id: &ValueId<Ctx>,
+    ) -> Option<PolkaCertificate<Ctx>> {
         self.driver
             .polka_certificates()
             .iter()
-            .find(|c| c.round == round && c.height == self.driver.height())
+            .find(|c| {
+                c.round == round && c.height == self.driver.height() && c.value_id == *value_id
+            })
             .cloned()
     }
 

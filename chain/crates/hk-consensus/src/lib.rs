@@ -26,10 +26,14 @@ pub mod rotation;
 /// V1: validator-set changes on a running chain — a seat admitted or removed by a
 /// supermajority of the current seats' roots (docs/V1-VALIDATOR-SET-CHANGES.md).
 pub mod setchange;
+/// v0.19.14: the durable record of what this seat has signed, asked before every vote and
+/// proposal signature.
+pub mod sign_record;
 
 pub use context::*;
 pub use hashsig_scheme::{op_seed, HkHashScheme, HkPriv, HkPub, HkSig};
 pub use provider::HkSigningProvider;
+pub use sign_record::SignRecord;
 pub use rotation::RotationCert;
 pub use setchange::{apply_set_change, quorum_power, reweight_roots, Approval, SetChange, SetChangeBody, SetChangeCert};
 

@@ -91,11 +91,13 @@ where
             return None;
         }
 
-        // Find the polka certificate for the pol_round
-        let polka_certificate_for_previous = self
-            .polka_certificates
-            .iter()
-            .find(|cert| cert.round == proposal.pol_round());
+        // Find the polka certificate for the pol_round.
+        // HK (v0.19.14): a polka certificate stands for ONE value. It is this proposal's proof
+        // of lock only when it is for the proposal's value; a round can hold certificates for
+        // several values (`store_and_multiplex_polka_certificate`).
+        let polka_certificate_for_previous = self.polka_certificates.iter().find(|cert| {
+            cert.round == proposal.pol_round() && cert.value_id == proposal.value().id()
+        });
 
         // Determine if there is a polka for a previous round, either from the vote keeper or from the polka certificate
         let polka_previous = proposal.pol_round().is_defined()
@@ -150,11 +152,12 @@ where
             return None;
         }
 
-        // Find the polka certificate for the current round
+        // Find the polka certificate for the current round.
+        // HK (v0.19.14): for the proposal's value, as above.
         let polka_certificate_for_current = self
             .polka_certificates
             .iter()
-            .find(|cert| cert.round == proposal.round());
+            .find(|cert| cert.round == proposal.round() && cert.value_id == proposal.value().id());
 
         // Determine if there is a polka for the current round, either from the vote keeper or from the polka certificate
         let polka_for_current = polka_certificate_for_current.is_some()

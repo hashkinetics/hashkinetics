@@ -57,13 +57,13 @@ use hk_consensus::{
     HkValue, HkVote,
 };
 use malachitebft_core_consensus::{
-    BufferAdmission, ConsensusMsg, Effect, Error, Input, Params, ProposedValue, Resumable,
+    BufferAdmission, ConsensusMsg, Effect, Error, Input, LivenessMsg, Params, ProposedValue, Resumable,
     Resume, Role, SignedConsensusMsg, State, ThresholdParams, WalEntry, BUFFER_HEIGHT_WINDOW,
     BUFFER_MAX_PROPOSAL_ROUNDS_PER_HEIGHT, BUFFER_MAX_VOTE_ROUNDS_PER_ADDRESS,
     CLAIM_FAILURE_WARNS_PER_WINDOW,
 };
 use malachitebft_core_types::{
-    CertificateError, CommitCertificate, CommitSignature, Context as _, NilOrVal, Round,
+    CertificateError, CommitCertificate, CommitSignature, Context as _, NilOrVal, PolkaCertificate, Round,
     RoundCertificate, RoundCertificateType, SignedMessage, SignedProposal, SignedVote, Threshold,
     ThresholdParam, Timeout, Validity, ValueOrigin, ValuePayload, VoteType, VotingPower,
 };
@@ -190,6 +190,12 @@ struct Harness {
     signed: u64,
     /// The commit certificate handed over with each `Effect::Decide`, in order.
     decided: Vec<CommitCertificate<HkContext>>,
+    /// v0.19.14: every entry handed to `Effect::WalAppend`, in order: what a restart reads
+    /// back. `clear` keeps it.
+    wal: Vec<WalEntry<HkContext>>,
+    /// v0.19.14: when set, the recorder's signer refuses every request, as a signing provider
+    /// does that may not sign (a used-up tree, a place the sign record does not allow).
+    refuse_signing: bool,
 }
 
 impl Harness {
@@ -252,8 +258,16 @@ fn on_effect(h: &mut Harness, effect: Effect<HkContext>) -> Result<Resume<HkCont
             rec(log, "PublishConsensusMsg", d);
             r.resume_with(())
         }
-        Effect::PublishLivenessMsg(_, r) => {
-            rec(log, "PublishLivenessMsg", String::new());
+        Effect::PublishLivenessMsg(msg, r) => {
+            // v0.19.14: what was published: a polka certificate by its round and value.
+            let d = match &msg {
+                LivenessMsg::PolkaCertificate(c) => {
+                    format!("polka h={} r={} value={}", c.height, c.round, c.value_id)
+                }
+                LivenessMsg::SkipRoundCertificate(c) => format!("skip h={} r={}", c.height, c.round),
+                LivenessMsg::Vote(v) => format!("vote h={} r={}", v.message.height, v.message.round),
+            };
+            rec(log, "PublishLivenessMsg", d);
             r.resume_with(())
         }
         Effect::RepublishVote(_, r) => {
@@ -307,6 +321,10 @@ fn on_effect(h: &mut Harness, effect: Effect<HkContext>) -> Result<Resume<HkCont
             r.resume_with(())
         }
         Effect::SignVote(vote, r) => {
+            if h.refuse_signing {
+                rec(log, "SignRefused", format!("vote {:?} h={} r={}", vote.typ, vote.height, vote.round));
+                return Err("the signer refuses".to_string());
+            }
             rec(
                 log,
                 "SignVote",
@@ -321,7 +339,15 @@ fn on_effect(h: &mut Harness, effect: Effect<HkContext>) -> Result<Resume<HkCont
             r.resume_with(SignedMessage::new(vote, signed_sig(h.signed)))
         }
         Effect::SignProposal(p, r) => {
-            rec(log, "SignProposal", format!("h={} r={}", p.height, p.round));
+            if h.refuse_signing {
+                rec(log, "SignRefused", format!("proposal h={} r={}", p.height, p.round));
+                return Err("the signer refuses".to_string());
+            }
+            rec(
+                log,
+                "SignProposal",
+                format!("h={} r={} pol={} value={}", p.height, p.round, p.pol_round, p.value.id()),
+            );
             h.signed += 1;
             r.resume_with(SignedMessage::new(p, signed_sig(h.signed)))
         }
@@ -387,14 +413,16 @@ fn on_effect(h: &mut Harness, effect: Effect<HkContext>) -> Result<Resume<HkCont
             rec(log, "VerifyRoundCertificate", verdict_detail(&verdict));
             r.resume_with(verdict)
         }
-        Effect::WalAppend(h, e, r) => {
+        Effect::WalAppend(height, e, r) => {
             let kind = match &e {
                 WalEntry::ConsensusMsg(SignedConsensusMsg::Vote(_)) => "vote",
                 WalEntry::ConsensusMsg(SignedConsensusMsg::Proposal(_)) => "proposal",
                 WalEntry::Timeout(_) => "timeout",
                 WalEntry::ProposedValue(_) => "value",
             };
-            rec(log, "WalAppend", format!("h={h} {kind}"));
+            rec(log, "WalAppend", format!("h={height} {kind}"));
+            // v0.19.14: the entry itself is kept too, in order (`Harness::wal`).
+            h.wal.push(e);
             r.resume_with(())
         }
         Effect::ExtendVote(_, _, _, r) => {
@@ -2551,7 +2579,10 @@ fn wal_replay_inside_a_height_decides_once() {
         let mine = c.commit_signatures.iter().find(|s| s.address == me).expect("our precommit in the certificate");
         assert!(mine.signature == precommits[0].signature, "{order}: with the copy held");
 
-        let polka = n.st.polka_certificate_at_round(Round::new(0)).expect("the polka certificate of round 0");
+        let polka = n
+            .st
+            .polka_certificate_at_round(Round::new(0), &HkValue::new(Bytes::copy_from_slice(b"V")).id())
+            .expect("the polka certificate of round 0 for V");
         let polka_names: Vec<HkAddress> = polka.polka_signatures.iter().map(|s| s.address).collect();
         assert!(each_once(&polka_names), "{order}: the polka certificate names each validator once: {polka_names:?}");
     }
@@ -2755,4 +2786,764 @@ fn one_vote_signed_three_times_is_held_once_and_another_value_is_evidence() {
     assert_eq!(kept.len(), 1);
     assert!(kept[0].signature == first.signature, "and does not take the place of the first");
     assert_eq!(precommit_timeouts(&n), 1, "nor does it fire anything again");
+}
+
+// ---------------------------------------------------------------------------------------------
+// v0.19.14: a polka certificate stands for one value. It is a proposal's proof of lock, and it
+// lets a proposal of the round in progress be precommitted, only when it is for that proposal's
+// value.
+// ---------------------------------------------------------------------------------------------
+
+/// The node locks on V in round 0 (the proposal, a polka, its precommit) and moves to round 1.
+/// A re-proposal there that names round 0 as its proof of lock is prevoted when it is V, the
+/// value round 0 holds a polka for. When it is another value W, the node casts no prevote for
+/// it, and the propose timeout of round 1 gives its prevote for nil.
+/// Caught mutant: drop the value from the certificate match (`core-driver` `mux.rs`) and the W case fails.
+#[test]
+fn a_re_proposal_is_prevoted_on_a_polka_for_its_own_value() {
+    const HH: u64 = 42; // rounds 0 and 1 of 42 both belong to other seats
+    for (txs, held_by_round_0) in [(&b"V"[..], true), (&b"W"[..], false)] {
+        let case = if held_by_round_0 { "the value of the polka" } else { "another value" };
+        let mut n = Node::at(HH);
+        n.start_height(HH);
+        n.h.clear();
+        let p0 = n.proposer(HH, 0);
+        let p1 = n.proposer(HH, 1);
+        let others: Vec<HkAddress> = n.addrs[1..].to_vec();
+
+        n.feed(Input::Proposal(honest_proposal(HH, Round::new(0), p0, b"V")));
+        n.feed(proposed_value(HH, Round::new(0), p0, b"V"));
+        for a in others {
+            n.feed(Input::Vote(prevote_for(HH, 0, b"V", a)));
+        }
+        let votes = n.h.details("SignVote");
+        assert_eq!(votes.len(), 2, "{case}: {votes:?}");
+        assert!(votes[1].contains("Precommit") && votes[1].contains("Val("), "{case}: locked on V: {}", votes[1]);
+        let v_id = HkValue::new(Bytes::copy_from_slice(b"V")).id();
+        let w_id = HkValue::new(Bytes::copy_from_slice(b"W")).id();
+        assert!(n.st.polka_certificate_at_round(Round::new(0), &v_id).is_some(), "{case}: round 0 holds a polka for V");
+        assert!(n.st.polka_certificate_at_round(Round::new(0), &w_id).is_none(), "{case}: and none for W");
+
+        n.feed(Input::TimeoutElapsed(Timeout::precommit(Round::new(0))));
+        assert_eq!(n.st.round(), Round::new(1), "{case}");
+
+        n.feed(Input::Proposal(proposal_with_pol(HH, Round::new(1), Round::new(0), p1, txs)));
+        n.feed(proposed_value_at(HH, Round::new(1), Round::new(0), p1, txs, ValueOrigin::Consensus));
+        let votes = n.h.details("SignVote");
+        if held_by_round_0 {
+            assert_eq!(votes.len(), 3, "{case}: {votes:?}");
+            assert!(
+                votes[2].contains("Prevote") && votes[2].contains("r=1") && votes[2].contains("Val("),
+                "{case}: the re-proposal of V is prevoted: {}",
+                votes[2]
+            );
+        } else {
+            assert_eq!(votes.len(), 2, "{case}: no vote on a proof of lock that is for another value: {votes:?}");
+            n.feed(Input::TimeoutElapsed(Timeout::propose(Round::new(1))));
+            let votes = n.h.details("SignVote");
+            assert_eq!(votes.len(), 3, "{case}: {votes:?}");
+            assert!(
+                votes[2].contains("Prevote") && votes[2].contains("r=1") && votes[2].contains("Nil"),
+                "{case}: the propose timeout gives a prevote for nil: {}",
+                votes[2]
+            );
+            assert!(held(&n, 1, VoteType::Precommit, n.addrs[0]).is_empty(), "{case}: and no precommit in round 1");
+        }
+    }
+}
+
+/// The round in progress: the node gets no proposal in time and prevotes nil; the other seats'
+/// prevotes give a polka for V, whose proposal it does not hold. A proposal for another value W
+/// in that round is not precommitted. When the proposal for V itself arrives, it is.
+/// Caught mutant: drop the value from the certificate match of the round in progress and the W step fails.
+#[test]
+fn a_polka_of_the_round_in_progress_counts_for_its_own_value() {
+    const HH: u64 = 42;
+    let mut n = Node::at(HH);
+    n.start_height(HH);
+    n.h.clear();
+    let me = n.addrs[0];
+    let p0 = n.proposer(HH, 0);
+    assert_ne!(p0, me);
+    let others: Vec<HkAddress> = n.addrs[1..].to_vec();
+
+    n.propose_timeout();
+    let votes = n.h.details("SignVote");
+    assert_eq!(votes.len(), 1, "{votes:?}");
+    assert!(votes[0].contains("Prevote") && votes[0].contains("Nil"), "{}", votes[0]);
+    for a in others {
+        n.feed(Input::Vote(prevote_for(HH, 0, b"V", a)));
+    }
+    let v_id = HkValue::new(Bytes::copy_from_slice(b"V")).id();
+    assert!(n.st.polka_certificate_at_round(Round::new(0), &v_id).is_some(), "round 0 holds a polka for V");
+
+    n.feed(Input::Proposal(honest_proposal(HH, Round::new(0), p0, b"W")));
+    n.feed(proposed_value(HH, Round::new(0), p0, b"W"));
+    let votes = n.h.details("SignVote");
+    assert_eq!(votes.len(), 1, "no precommit for W on a polka that is for V: {votes:?}");
+    assert!(held(&n, 0, VoteType::Precommit, me).is_empty());
+
+    n.feed(Input::Proposal(honest_proposal(HH, Round::new(0), p0, b"V")));
+    n.feed(proposed_value(HH, Round::new(0), p0, b"V"));
+    let votes = n.h.details("SignVote");
+    assert_eq!(votes.len(), 2, "{votes:?}");
+    assert!(votes[1].contains("Precommit") && votes[1].contains("Val("), "the polka's own value is precommitted: {}", votes[1]);
+    let mine = held(&n, 0, VoteType::Precommit, me);
+    assert_eq!(mine.len(), 1);
+    assert_eq!(mine[0].message.value, NilOrVal::Val(v_id), "and it is V");
+}
+
+/// A polka certificate as another seat sends it: the prevotes of `addrs` for the value with
+/// these bytes at (height, round).
+fn polka_cert(height: u64, round: u32, txs: &[u8], addrs: &[HkAddress]) -> Input<HkContext> {
+    let id = HkValue::new(Bytes::copy_from_slice(txs)).id();
+    Input::PolkaCertificate(PolkaCertificate::new(
+        HkHeight::new(height),
+        Round::new(round),
+        id,
+        addrs.iter().map(|a| prevote_for(height, round, txs, *a)).collect(),
+    ))
+}
+
+/// The node passes `rounds` rounds of `height` without a proposal: in each it prevotes nil at
+/// the propose timeout, precommits nil at the prevote timeout and leaves at the precommit
+/// timeout. It holds no lock and no valid value afterwards.
+fn pass_rounds_without_a_proposal(n: &mut Node, rounds: u32) {
+    for r in 0..rounds {
+        n.feed(Input::TimeoutElapsed(Timeout::propose(Round::new(r))));
+        n.feed(Input::TimeoutElapsed(Timeout::prevote(Round::new(r))));
+        n.feed(Input::TimeoutElapsed(Timeout::precommit(Round::new(r))));
+    }
+    assert_eq!(n.st.round(), Round::new(rounds), "the node is in round {rounds}");
+}
+
+/// A seat that saw none of the prevotes of the earlier round holds that round's polka only as
+/// a certificate another seat sent it. The certificate is a re-proposal's proof of lock when
+/// it is for the re-proposal's value and round, whichever of the two arrives first. A
+/// certificate for another value of that round, and a certificate for the same value of
+/// another round, are not: the node casts no prevote for the re-proposal and prevotes nil when
+/// its propose timeout ends.
+/// Caught mutant: drop the value from the certificate match (`core-driver` `mux.rs`) and the "another
+/// value" case fails.
+#[test]
+fn a_received_polka_certificate_is_a_proof_of_lock_for_its_own_value_and_round() {
+    const HH: u64 = 42; // rounds 0, 1 and 2 of 42 belong to other seats
+
+    // The certificate of round 0 for V, and the re-proposal of V in round 1, in both orders.
+    for certificate_first in [true, false] {
+        let order = if certificate_first { "certificate first" } else { "proposal first" };
+        let mut n = Node::at(HH);
+        n.start_height(HH);
+        let others: Vec<HkAddress> = n.addrs[1..].to_vec();
+        let p1 = n.proposer(HH, 1);
+        assert_ne!(p1, n.addrs[0]);
+        pass_rounds_without_a_proposal(&mut n, 1);
+        n.h.clear();
+
+        if certificate_first {
+            n.feed(polka_cert(HH, 0, b"V", &others));
+            assert_eq!(n.h.count("SignVote"), 0, "{order}: the certificate alone moves no vote");
+        }
+        n.feed(Input::Proposal(proposal_with_pol(HH, Round::new(1), Round::new(0), p1, b"V")));
+        n.feed(proposed_value_at(HH, Round::new(1), Round::new(0), p1, b"V", ValueOrigin::Consensus));
+        if !certificate_first {
+            assert_eq!(n.h.count("SignVote"), 0, "{order}: no proof of lock yet, no vote");
+            n.feed(polka_cert(HH, 0, b"V", &others));
+        }
+        assert_eq!(n.h.details("VerifyPolkaCertificate"), vec!["ok".to_string()], "{order}");
+        let votes = n.h.details("SignVote");
+        assert_eq!(votes.len(), 1, "{order}: {votes:?}");
+        assert!(
+            votes[0].contains("Prevote") && votes[0].contains("r=1") && votes[0].contains("Val("),
+            "{order}: the re-proposal of V is prevoted on the certificate: {}",
+            votes[0]
+        );
+    }
+
+    // A certificate of round 0 for ANOTHER VALUE is no proof of lock for V.
+    {
+        let mut n = Node::at(HH);
+        n.start_height(HH);
+        let others: Vec<HkAddress> = n.addrs[1..].to_vec();
+        let p1 = n.proposer(HH, 1);
+        pass_rounds_without_a_proposal(&mut n, 1);
+        n.h.clear();
+        n.feed(polka_cert(HH, 0, b"W", &others));
+        n.feed(Input::Proposal(proposal_with_pol(HH, Round::new(1), Round::new(0), p1, b"V")));
+        n.feed(proposed_value_at(HH, Round::new(1), Round::new(0), p1, b"V", ValueOrigin::Consensus));
+        assert_eq!(n.h.count("SignVote"), 0, "another value: no vote: {:?}", n.h.details("SignVote"));
+        n.feed(Input::TimeoutElapsed(Timeout::propose(Round::new(1))));
+        let votes = n.h.details("SignVote");
+        assert_eq!(votes.len(), 1, "another value: {votes:?}");
+        assert!(
+            votes[0].contains("Prevote") && votes[0].contains("r=1") && votes[0].contains("Nil"),
+            "another value: the propose timeout gives a prevote for nil: {}",
+            votes[0]
+        );
+    }
+
+    // A certificate for V of ANOTHER ROUND (round 0) is no proof of lock for a re-proposal
+    // that names round 1.
+    {
+        let mut n = Node::at(HH);
+        n.start_height(HH);
+        let others: Vec<HkAddress> = n.addrs[1..].to_vec();
+        let p2 = n.proposer(HH, 2);
+        assert_ne!(p2, n.addrs[0]);
+        pass_rounds_without_a_proposal(&mut n, 2);
+        n.h.clear();
+        n.feed(polka_cert(HH, 0, b"V", &others));
+        n.feed(Input::Proposal(proposal_with_pol(HH, Round::new(2), Round::new(1), p2, b"V")));
+        n.feed(proposed_value_at(HH, Round::new(2), Round::new(1), p2, b"V", ValueOrigin::Consensus));
+        assert_eq!(n.h.count("SignVote"), 0, "another round: no vote: {:?}", n.h.details("SignVote"));
+        n.feed(Input::TimeoutElapsed(Timeout::propose(Round::new(2))));
+        let votes = n.h.details("SignVote");
+        assert_eq!(votes.len(), 1, "another round: {votes:?}");
+        assert!(
+            votes[0].contains("Prevote") && votes[0].contains("r=2") && votes[0].contains("Nil"),
+            "another round: the propose timeout gives a prevote for nil: {}",
+            votes[0]
+        );
+    }
+}
+
+/// This node as the proposer of the next round. It precommits V in round 0. A second proposal
+/// for round 0, for another value W, then leaves its valid value as it is: in round 1, its own
+/// round, it proposes V again and names round 0 as the proof of lock, publishes the polka
+/// certificate of round 0 for V (and no other), and prevotes V.
+/// Caught mutant: drop the value from the certificate match of the round in progress (`core-driver`
+/// `mux.rs`) and the `SignProposal` assertion fails.
+#[test]
+fn the_proposer_of_the_next_round_re_proposes_the_value_it_holds_a_polka_for() {
+    const HH: u64 = 44; // round 0 of 44 belongs to another seat, round 1 to this node
+    let mut n = Node::at(HH);
+    n.start_height(HH);
+    let me = n.addrs[0];
+    let p0 = n.proposer(HH, 0);
+    assert_ne!(p0, me);
+    assert_eq!(n.proposer(HH, 1), me, "round 1 of this height is this node's");
+    let others: Vec<HkAddress> = n.addrs[1..].to_vec();
+    let v_id = HkValue::new(Bytes::copy_from_slice(b"V")).id();
+    let w_id = HkValue::new(Bytes::copy_from_slice(b"W")).id();
+
+    n.feed(Input::Proposal(honest_proposal(HH, Round::new(0), p0, b"V")));
+    n.feed(proposed_value(HH, Round::new(0), p0, b"V"));
+    for a in &others {
+        n.feed(Input::Vote(prevote_for(HH, 0, b"V", *a)));
+    }
+    let mine = held(&n, 0, VoteType::Precommit, me);
+    assert_eq!(mine.len(), 1);
+    assert_eq!(mine[0].message.value, NilOrVal::Val(v_id), "precommitted V in round 0");
+
+    // A second proposal of round 0, for W: its value is handed over, nothing is voted.
+    n.feed(Input::Proposal(honest_proposal(HH, Round::new(0), p0, b"W")));
+    n.feed(proposed_value(HH, Round::new(0), p0, b"W"));
+    assert_eq!(n.h.count("SignVote"), 2, "{:?}", n.h.details("SignVote"));
+
+    n.h.clear();
+    clear_captured_log();
+    n.feed(Input::TimeoutElapsed(Timeout::precommit(Round::new(0))));
+    assert_eq!(n.st.round(), Round::new(1));
+
+    assert_eq!(n.h.count("GetValue"), 0, "the node holds a valid value: the host is not asked for one");
+    assert_eq!(
+        n.h.details("SignProposal"),
+        vec![format!("h={HH} r=1 pol=0 value={v_id}")],
+        "the node proposes V again and names round 0"
+    );
+    let published = n.h.details("PublishLivenessMsg");
+    assert_eq!(
+        published,
+        vec![format!("polka h={HH} r=0 value={v_id}")],
+        "exactly the certificate of round 0 for V is published"
+    );
+    assert!(!published.iter().any(|d| d.contains(&w_id.to_string())));
+    assert!(
+        !captured_log().contains("No polka certificate held"),
+        "the certificate was held: nothing to report"
+    );
+    let votes = n.h.details("SignVote");
+    assert_eq!(votes.len(), 1, "{votes:?}");
+    assert!(
+        votes[0].contains("Prevote") && votes[0].contains("r=1") && votes[0].contains(&format!("{v_id:?}")),
+        "the node prevotes its own re-proposal of V: {}",
+        votes[0]
+    );
+}
+
+/// From round 10 on a seat that precommits a value also publishes that value's proposal and
+/// its polka certificate, so every seat can see what it locked on. The certificate it
+/// publishes is the one for the value it precommitted, also when the round holds a
+/// certificate for another value.
+/// Caught mutant: look the certificate up by its round alone (`core-consensus` `state.rs`
+/// `polka_certificate_at_round`) and the last assertion fails.
+#[test]
+fn a_precommit_from_round_ten_on_publishes_the_polka_of_its_own_value() {
+    const HH: u64 = 42;
+    const R: u32 = 10;
+    assert_eq!(malachitebft_core_consensus::HIDDEN_LOCK_ROUND, Round::new(R));
+    let mut n = Node::at(HH);
+    n.start_height(HH);
+    let me = n.addrs[0];
+    let (a, b, c) = (n.addrs[1], n.addrs[2], n.addrs[3]);
+    let p = n.proposer(HH, R);
+    assert_ne!(p, me, "round 10 of this height belongs to another seat");
+    let v_id = HkValue::new(Bytes::copy_from_slice(b"V")).id();
+    let w_id = HkValue::new(Bytes::copy_from_slice(b"W")).id();
+
+    // Two seats' precommits of round 10 take the node there.
+    let skip = round_cert(
+        HH,
+        R,
+        RoundCertificateType::Skip,
+        &[vote(HH, R, VoteType::Precommit, a, HONEST), vote(HH, R, VoteType::Precommit, b, HONEST)],
+    );
+    n.feed(skip);
+    assert_eq!(n.st.round(), Round::new(R), "the node is in round 10");
+
+    // The round holds a certificate for W before anything of V arrives.
+    n.feed(polka_cert(HH, R, b"W", &[a, b, c]));
+    assert!(n.st.polka_certificate_at_round(Round::new(R), &w_id).is_some());
+
+    n.feed(Input::Proposal(honest_proposal(HH, Round::new(R), p, b"V")));
+    n.feed(proposed_value(HH, Round::new(R), p, b"V"));
+    n.h.clear();
+    // The three seats' prevotes for W are the ones the vote keeper holds for this round (the
+    // certificate above), so the polka for V comes as a certificate too.
+    n.feed(polka_cert(HH, R, b"V", &[a, b, c]));
+    let mine = held(&n, R, VoteType::Precommit, me);
+    assert_eq!(mine.len(), 1, "the polka for V: our precommit");
+    assert_eq!(mine[0].message.value, NilOrVal::Val(v_id));
+
+    assert_eq!(n.h.details("RestreamProposal"), vec![format!("h={HH} r={R}")]);
+    let polkas: Vec<String> =
+        n.h.details("PublishLivenessMsg").into_iter().filter(|d| d.starts_with("polka")).collect();
+    assert_eq!(
+        polkas,
+        vec![format!("polka h={HH} r={R} value={v_id}")],
+        "the certificate published is the one for the value precommitted"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// v0.19.14: every vote the vote keeper is given is in the WAL, also a vote that a certificate
+// carries. The votes of a round certificate and the prevotes of a polka certificate take the
+// path of a vote that arrived alone: verified, written, counted. A node that reads its WAL back
+// counts the same votes in the same order.
+// ---------------------------------------------------------------------------------------------
+
+/// The inputs a restart feeds for these WAL entries, in order (engine `consensus.rs`,
+/// `wal_replay`).
+fn replay_inputs(wal: &[WalEntry<HkContext>]) -> Vec<Input<HkContext>> {
+    wal.iter()
+        .cloned()
+        .map(|entry| match entry {
+            WalEntry::ConsensusMsg(SignedConsensusMsg::Vote(v)) => Input::Vote(v),
+            WalEntry::ConsensusMsg(SignedConsensusMsg::Proposal(p)) => Input::Proposal(p),
+            WalEntry::Timeout(t) => Input::TimeoutElapsed(t),
+            WalEntry::ProposedValue(v) => Input::ProposedValue(v, ValueOrigin::Consensus),
+        })
+        .collect()
+}
+
+/// A new node at `height` that has read `wal` back. The node that wrote it must be dropped
+/// first (one `Node` at a time).
+fn replayed(height: u64, wal: &[WalEntry<HkContext>]) -> Node {
+    let mut n = Node::at(height);
+    n.start_height(height);
+    for input in replay_inputs(wal) {
+        n.try_feed(input).unwrap_or_else(|e| panic!("the WAL is read back without error: {e}"));
+    }
+    n
+}
+
+/// The VOTE entries the node has written to the WAL since it was built, in order.
+fn wal_vote_entries(n: &Node) -> Vec<SignedVote<HkContext>> {
+    n.h.wal
+        .iter()
+        .filter_map(|e| match e {
+            WalEntry::ConsensusMsg(SignedConsensusMsg::Vote(v)) => Some(v.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Who signed these votes, in order.
+fn signed_by(votes: &[SignedVote<HkContext>]) -> Vec<HkAddress> {
+    votes.iter().map(|v| v.message.validator_address).collect()
+}
+
+/// What the driver holds: its round and step, the locked and the valid value with their
+/// rounds, and the value and round of every polka certificate.
+fn driver_state(n: &Node) -> String {
+    let rs = n.st.driver.round_state();
+    let locked = rs.locked.as_ref().map(|l| format!("{}@{}", l.value.id(), l.round));
+    let valid = rs.valid.as_ref().map(|v| format!("{}@{}", v.value.id(), v.round));
+    let mut polkas: Vec<String> =
+        n.st.driver.polka_certificates().iter().map(|c| format!("{}@{}", c.value_id, c.round)).collect();
+    polkas.sort();
+    polkas.dedup();
+    format!("round={} step={:?} locked={locked:?} valid={valid:?} polkas={polkas:?}", rs.round, rs.step)
+}
+
+/// A seat prevotes a re-proposal and then precommits its value because of polka certificates
+/// other seats sent it. The prevotes of each certificate are in the WAL before the vote of
+/// this seat that follows from them. A node that starts again and reads the WAL back in order
+/// signs the same votes and holds the same lock, valid value and polka.
+/// Caught mutant: apply a polka certificate without the loop over its prevotes (`core-consensus`
+/// `handle/liveness.rs`, `on_polka_certificate`) and the first certificate writes no entry;
+/// apply the certificate ahead of its prevotes and our precommit is written before them.
+#[test]
+fn a_lock_taken_on_received_polka_certificates_is_rebuilt_from_the_wal() {
+    const HH: u64 = 42; // rounds 0, 1 and 2 of 42 belong to other seats
+    let v_id = HkValue::new(Bytes::copy_from_slice(b"V")).id();
+
+    let mut n = Node::at(HH);
+    n.start_height(HH);
+    let me = n.addrs[0];
+    let (a, b, c) = (n.addrs[1], n.addrs[2], n.addrs[3]);
+    let p1 = n.proposer(HH, 1);
+    assert_ne!(p1, me);
+    pass_rounds_without_a_proposal(&mut n, 1);
+
+    // Round 1: the polka of round 0 for V arrives as a certificate.
+    let before = wal_vote_entries(&n).len();
+    n.feed(polka_cert(HH, 0, b"V", &[a, b, c]));
+    let written = wal_vote_entries(&n)[before..].to_vec();
+    assert_eq!(signed_by(&written), vec![a, b, c], "its three prevotes are in the WAL");
+    assert_eq!(n.h.count("SignVote"), 2, "the two nil votes of round 0 only");
+
+    // The re-proposal of V that names round 0 is prevoted.
+    n.feed(Input::Proposal(proposal_with_pol(HH, Round::new(1), Round::new(0), p1, b"V")));
+    n.feed(proposed_value_at(HH, Round::new(1), Round::new(0), p1, b"V", ValueOrigin::Consensus));
+    assert_eq!(n.h.count("SignVote"), 3, "{:?}", n.h.details("SignVote"));
+
+    // The polka of round 1 for V arrives as a certificate: the precommit for V.
+    let before = wal_vote_entries(&n).len();
+    n.feed(polka_cert(HH, 1, b"V", &[a, b, c]));
+    let written = wal_vote_entries(&n)[before..].to_vec();
+    assert_eq!(
+        signed_by(&written),
+        vec![a, b, me, c],
+        "the prevotes that complete the polka, then our precommit, then the last prevote"
+    );
+    assert!(
+        written[2].message.typ == VoteType::Precommit && written[2].message.value == NilOrVal::Val(v_id),
+        "our precommit for V"
+    );
+    let signed = n.h.details("SignVote");
+    assert_eq!(signed.len(), 4, "{signed:?}");
+    assert!(
+        signed[3].starts_with("Precommit") && signed[3].contains(" r=1 ") && signed[3].contains(&format!("{v_id:?}")),
+        "{}",
+        signed[3]
+    );
+    let first_run = driver_state(&n);
+    assert!(first_run.contains(&format!("locked=Some(\"{v_id}@1\")")), "{first_run}");
+    let wal = n.h.wal.clone();
+    drop(n);
+
+    let n = replayed(HH, &wal);
+    assert_eq!(n.h.details("SignVote"), signed, "the same four votes in the same order");
+    assert_eq!(driver_state(&n), first_run, "the same round, step, lock, valid value and polka");
+    assert_eq!(n.h.count("VerifyPolkaCertificate"), 0, "from the vote entries alone");
+    let mine = held(&n, 1, VoteType::Precommit, me);
+    assert_eq!(mine.len(), 1, "our precommit of round 1 is held once");
+    assert_eq!(mine[0].message.value, NilOrVal::Val(v_id));
+}
+
+/// The votes of a round certificate take the path of a vote that arrived alone: each one that
+/// verifies and is not held yet is written to the WAL once and then counted. The same
+/// certificate again, under other valid signatures, writes nothing. A vote that does not
+/// verify is not written. A node that reads the WAL back enters the same round.
+/// Caught mutant: apply the certificate's votes without the write (`handle/liveness.rs`,
+/// `on_round_certificate`) and the WAL holds none of them; drop the held-vote check
+/// (`handle/vote.rs`, `journal_and_apply_vote`) and the second arrival writes them again.
+#[test]
+fn the_votes_of_a_round_certificate_are_written_to_the_wal_once() {
+    let mut n = Node::at(H);
+    n.start_height(H);
+    let (a, b, c) = (n.addrs[1], n.addrs[2], n.addrs[3]);
+    let precommits = [
+        vote(H, 0, VoteType::Precommit, a, HONEST),
+        vote(H, 0, VoteType::Precommit, b, HONEST),
+        vote(H, 0, VoteType::Precommit, c, HONEST),
+    ];
+
+    n.feed(round_cert(H, 0, RoundCertificateType::Precommit, &precommits));
+    assert_eq!(signed_by(&wal_vote_entries(&n)), vec![a, b, c], "one entry per vote, in the certificate's order");
+
+    // The same certificate again, under other valid signatures.
+    let again: Vec<SignedVote<HkContext>> =
+        precommits.iter().enumerate().map(|(k, v)| resigned(v, k as u64 + 1)).collect();
+    n.feed(round_cert(H, 0, RoundCertificateType::Precommit, &again));
+    assert_eq!(n.h.details("VerifyRoundCertificate"), vec!["ok".to_string(), "ok".to_string()]);
+    assert_eq!(wal_votes(&n), 3, "votes the node holds are not written twice");
+    for x in [a, b, c] {
+        assert_eq!(held(&n, 0, VoteType::Precommit, x).len(), 1);
+    }
+    assert!(n.st.driver.votes().evidence().is_empty());
+
+    // A skip certificate for round 2 with one vote that does not verify.
+    let skip = [
+        failing_copy(&vote(H, 2, VoteType::Prevote, a, HONEST)),
+        vote(H, 2, VoteType::Prevote, b, HONEST),
+        vote(H, 2, VoteType::Prevote, c, HONEST),
+    ];
+    n.feed(round_cert(H, 2, RoundCertificateType::Skip, &skip));
+    assert_eq!(n.st.round(), Round::new(2), "the node moves to round 2");
+    assert_eq!(
+        signed_by(&wal_vote_entries(&n)),
+        vec![a, b, c, b, c],
+        "the two votes that verify are written; the one that does not is not"
+    );
+    let first_run = driver_state(&n);
+    let wal = n.h.wal.clone();
+    drop(n);
+
+    let n = replayed(H, &wal);
+    assert_eq!(n.st.round(), Round::new(2), "the WAL takes the node to round 2 again");
+    assert_eq!(driver_state(&n), first_run);
+    assert_eq!(n.h.count("VerifyRoundCertificate"), 0, "from the vote entries alone");
+}
+
+/// A vote the node holds is not written again when a certificate carries it, also under
+/// another valid signature, and a prevote it holds is not verified again when a polka
+/// certificate carries it. A polka certificate whose prevotes are all held writes nothing
+/// and verifies no vote. A validator whose other prevote of that round is held gets no entry
+/// and no evidence from the certificate, and the certificate is held as a whole.
+/// Caught mutant: drop the held-vote check (`handle/vote.rs`, `journal_and_apply_vote`) and the round
+/// certificate writes the held precommit again; drop the recorded-prevote check
+/// (`handle/liveness.rs`, `on_polka_certificate`) and the held prevote is verified again, and
+/// the other prevote of a validator is written and kept as evidence; leave out the
+/// certificate after its prevotes and it is not held.
+#[test]
+fn a_vote_the_node_holds_is_not_written_again_from_a_certificate() {
+    let v_id = HkValue::new(Bytes::copy_from_slice(b"V")).id();
+    {
+        let mut n = Node::at(H);
+        n.start_height(H);
+        let (a, b, c) = (n.addrs[1], n.addrs[2], n.addrs[3]);
+
+        // A precommit that arrived alone, then a round certificate that carries it again.
+        let first = vote(H, 0, VoteType::Precommit, a, HONEST);
+        n.feed(Input::Vote(first.clone()));
+        assert_eq!(wal_votes(&n), 1);
+        n.feed(round_cert(
+            H,
+            0,
+            RoundCertificateType::Precommit,
+            &[resigned(&first, 1), vote(H, 0, VoteType::Precommit, b, HONEST), vote(H, 0, VoteType::Precommit, c, HONEST)],
+        ));
+        assert_eq!(wal_votes(&n), 3, "the two new votes only: {:?}", n.h.details("WalAppend"));
+        let kept = held(&n, 0, VoteType::Precommit, a);
+        assert_eq!(kept.len(), 1);
+        assert!(kept[0].signature == first.signature, "the first copy is the one held");
+
+        // A prevote that arrived alone, then a polka certificate that carries it again.
+        n.feed(Input::Vote(prevote_for(H, 0, b"V", a)));
+        assert_eq!(wal_votes(&n), 4);
+        let verified = n.verifies();
+        n.feed(polka_cert(H, 0, b"V", &[a, b, c]));
+        assert_eq!(n.h.details("VerifyPolkaCertificate"), vec!["ok".to_string()]);
+        assert_eq!(wal_votes(&n), 6, "the two new prevotes only");
+        assert_eq!(n.verifies() - verified, 2, "the prevote held is not verified again");
+
+        // The same certificate again: no vote of it is verified or written.
+        let verified = n.verifies();
+        n.feed(polka_cert(H, 0, b"V", &[a, b, c]));
+        assert_eq!(wal_votes(&n), 6);
+        assert_eq!(n.verifies(), verified);
+        assert!(n.st.driver.votes().evidence().is_empty());
+    }
+
+    // A validator whose other prevote of the round is held.
+    let mut n = Node::at(H);
+    n.start_height(H);
+    let (a, b, c) = (n.addrs[1], n.addrs[2], n.addrs[3]);
+    let nil_from_a = vote(H, 0, VoteType::Prevote, a, HONEST);
+    n.feed(Input::Vote(nil_from_a.clone()));
+    n.feed(polka_cert(H, 0, b"V", &[a, b, c]));
+    assert_eq!(n.h.details("VerifyPolkaCertificate"), vec!["ok".to_string()]);
+    let written = wal_vote_entries(&n);
+    assert_eq!(signed_by(&written), vec![a, b, c], "one entry per validator");
+    assert_eq!(written[0].message, nil_from_a.message, "a's only entry is the prevote that arrived alone");
+    assert!(n.st.driver.votes().evidence().is_empty(), "the certificate adds no evidence");
+    let kept = held(&n, 0, VoteType::Prevote, a);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].message.value, NilOrVal::Nil, "and a's prevote held is still the first");
+    assert!(
+        n.st.polka_certificate_at_round(Round::new(0), &v_id).is_some(),
+        "the certificate is held as a whole"
+    );
+}
+
+/// The prevotes of a polka certificate are counted by the vote keeper, as prevotes that
+/// arrive alone are. A certificate of the round in progress that arrives before the proposal
+/// moves no vote. When the proposal for its value arrives the node prevotes it and, on the
+/// polka it holds, precommits it at once. A node that reads the WAL back signs the same two
+/// votes and holds the same lock.
+/// Caught mutant: write the certificate's prevotes without giving them to the vote keeper
+/// (`handle/liveness.rs`, `on_polka_certificate`) and the node signs the prevote only.
+#[test]
+fn a_polka_certificate_ahead_of_its_proposal_counts_when_the_proposal_arrives() {
+    const HH: u64 = 42;
+    let mut n = Node::at(HH);
+    n.start_height(HH);
+    let me = n.addrs[0];
+    let p0 = n.proposer(HH, 0);
+    assert_ne!(p0, me);
+    let others: Vec<HkAddress> = n.addrs[1..].to_vec();
+
+    n.feed(polka_cert(HH, 0, b"V", &others));
+    assert_eq!(wal_votes(&n), 3);
+    assert_eq!(n.h.count("SignVote"), 0, "no proposal yet: no vote");
+
+    n.feed(Input::Proposal(honest_proposal(HH, Round::new(0), p0, b"V")));
+    n.feed(proposed_value(HH, Round::new(0), p0, b"V"));
+    let signed = n.h.details("SignVote");
+    assert_eq!(signed.len(), 2, "{signed:?}");
+    assert!(signed[0].starts_with("Prevote") && signed[0].contains("Val("), "{}", signed[0]);
+    assert!(signed[1].starts_with("Precommit") && signed[1].contains("Val("), "the polka is counted: {}", signed[1]);
+    let first_run = driver_state(&n);
+    let wal = n.h.wal.clone();
+    drop(n);
+
+    let n = replayed(HH, &wal);
+    assert_eq!(n.h.details("SignVote"), signed);
+    assert_eq!(driver_state(&n), first_run);
+}
+
+/// A polka certificate of a later round: its prevotes are votes of that round from more than
+/// one third of the voting power, so the node moves to that round, as it does on votes that
+/// arrive alone. A node that reads the WAL back is in the same round and holds the same polka.
+/// Caught mutant: write the certificate's prevotes without giving them to the vote keeper
+/// (`handle/liveness.rs`, `on_polka_certificate`) and the node stays in round 0.
+#[test]
+fn a_polka_certificate_of_a_later_round_takes_the_node_to_that_round() {
+    const HH: u64 = 42;
+    let v_id = HkValue::new(Bytes::copy_from_slice(b"V")).id();
+    let mut n = Node::at(HH);
+    n.start_height(HH);
+    let others: Vec<HkAddress> = n.addrs[1..].to_vec();
+    assert_ne!(n.proposer(HH, 2), n.addrs[0], "round 2 of 42 belongs to another seat");
+
+    n.feed(polka_cert(HH, 2, b"V", &others));
+    assert_eq!(wal_votes(&n), 3);
+    assert_eq!(n.st.round(), Round::new(2), "more than one third of the power voted in round 2");
+    assert_eq!(n.h.count("SignVote"), 0);
+    assert!(n.st.polka_certificate_at_round(Round::new(2), &v_id).is_some());
+    let first_run = driver_state(&n);
+    let wal = n.h.wal.clone();
+    drop(n);
+
+    let n = replayed(HH, &wal);
+    assert_eq!(n.st.round(), Round::new(2));
+    assert_eq!(driver_state(&n), first_run);
+}
+
+/// Nothing is written and no vote is counted for a polka certificate that does not pass its
+/// check, or for a certificate of another height. Of a certificate that passes, a prevote
+/// whose own signature does not verify is neither written nor counted.
+/// Caught mutant: run the loop over the prevotes ahead of the certificate check (`handle/liveness.rs`,
+/// `on_polka_certificate`) and the certificate that fails leaves two entries; drop the check
+/// of each prevote and the last case writes and counts six.
+#[test]
+fn a_certificate_that_fails_or_is_for_another_height_writes_nothing() {
+    const HH: u64 = 42;
+    let v_id = HkValue::new(Bytes::copy_from_slice(b"V")).id();
+    {
+        let mut n = Node::at(HH);
+        n.start_height(HH);
+        n.h.clear();
+        let (a, b, c) = (n.addrs[1], n.addrs[2], n.addrs[3]);
+        n.feed(Input::PolkaCertificate(PolkaCertificate::new(
+            HkHeight::new(HH),
+            Round::new(0),
+            v_id,
+            vec![failing_copy(&prevote_for(HH, 0, b"V", a)), prevote_for(HH, 0, b"V", b), prevote_for(HH, 0, b"V", c)],
+        )));
+        let verdicts = n.h.details("VerifyPolkaCertificate");
+        assert_eq!(verdicts.len(), 1);
+        assert!(verdicts[0].starts_with("Not enough voting power"), "{}", verdicts[0]);
+        assert_eq!(n.h.count("WalAppend"), 0, "a certificate that fails writes nothing");
+        assert_eq!(n.verifies(), 0, "and none of its prevotes is verified on its own");
+        assert!(n.st.driver.votes().per_round(Round::new(0)).is_none(), "or counted");
+
+        n.feed(polka_cert(HH + 1, 0, b"V", &[a, b, c]));
+        n.feed(polka_cert(HH - 1, 0, b"V", &[a, b, c]));
+        n.feed(round_cert(
+            HH + 1,
+            0,
+            RoundCertificateType::Precommit,
+            &[
+                vote(HH + 1, 0, VoteType::Precommit, a, HONEST),
+                vote(HH + 1, 0, VoteType::Precommit, b, HONEST),
+                vote(HH + 1, 0, VoteType::Precommit, c, HONEST),
+            ],
+        ));
+        assert_eq!(n.h.count("VerifyPolkaCertificate"), 1, "another height: not checked");
+        assert_eq!(n.h.count("VerifyRoundCertificate"), 0, "another height: not checked");
+        assert_eq!(n.h.count("WalAppend"), 0, "another height: nothing written");
+        assert!(n.h.wal.is_empty());
+    }
+
+    let set = HkValidatorSet::new((0..7u8).map(|i| validator(i, 1)));
+    let me = set.iter().next().unwrap().address;
+    let mut n = Node::build(set, me, HH, true);
+    n.start_height(HH);
+    n.h.clear();
+    let a: Vec<HkAddress> = n.addrs.clone(); // a[0] is this node
+    let mut votes = vec![failing_copy(&prevote_for(HH, 0, b"V", a[1]))];
+    votes.extend(a[2..7].iter().map(|x| prevote_for(HH, 0, b"V", *x)));
+    n.feed(Input::PolkaCertificate(PolkaCertificate::new(HkHeight::new(HH), Round::new(0), v_id, votes)));
+    assert_eq!(n.h.details("VerifyPolkaCertificate"), vec!["ok".to_string()], "five of seven verify");
+    assert_eq!(n.verifies(), 6, "each prevote is verified on its own");
+    assert_eq!(n.h.details("VerifySignature")[0], format!("vote h={HH} addr={} sig=zero", a[1]));
+    assert_eq!(signed_by(&wal_vote_entries(&n)), a[2..7].to_vec(), "the prevote that does not verify is not written");
+    assert!(held(&n, 0, VoteType::Prevote, a[1]).is_empty(), "nor counted");
+    assert!(
+        n.st.driver.votes().is_threshold_met(&Round::new(0), VoteType::Prevote, Threshold::Value(v_id)),
+        "the five that verify are counted"
+    );
+}
+
+/// A signature the signer refuses ends that one input with an error, and nothing is published
+/// for it. The node stays usable: it takes the other seats' votes, decides the value they
+/// decide, and the certificate names those seats alone.
+/// Caught mutant: let the recorder sign although `refuse_signing` is set and the first
+/// `is_err` assertion fails.
+#[test]
+fn a_seat_whose_signature_is_refused_stays_up_and_decides_with_the_others() {
+    const HH: u64 = 42; // round 0 of 42 belongs to another seat
+    let mut n = Node::at(HH);
+    n.start_height(HH);
+    n.h.clear();
+    n.h.refuse_signing = true;
+    let me = n.addrs[0];
+    let p0 = n.proposer(HH, 0);
+    assert_ne!(p0, me);
+    let others: Vec<HkAddress> = n.addrs[1..].to_vec();
+
+    // The proposal of round 0 asks for our prevote: refused.
+    n.feed(Input::Proposal(honest_proposal(HH, Round::new(0), p0, b"V")));
+    let refused = n.try_feed(proposed_value(HH, Round::new(0), p0, b"V"));
+    assert!(refused.is_err(), "the refused signature ends the input with an error");
+    assert_eq!(n.h.details("SignRefused"), vec![format!("vote Prevote h={HH} r=0")]);
+    assert_eq!(n.h.count("PublishConsensusMsg"), 0, "nothing is published for it");
+    assert!(held(&n, 0, VoteType::Prevote, me).is_empty(), "and no vote of ours is held");
+
+    // The other seats vote. The polka asks for our precommit: refused as well. Nothing panics.
+    for a in &others {
+        let _ = n.try_feed(Input::Vote(prevote_for(HH, 0, b"V", *a)));
+    }
+    assert_eq!(n.h.count("SignRefused"), 2, "{:?}", n.h.details("SignRefused"));
+    for a in &others {
+        let _ = n.try_feed(Input::Vote(precommit_for(HH, 0, b"V", *a)));
+    }
+    assert_eq!(n.h.count("Decide"), 1, "the node decides with the three other seats: {:?}", n.h.kinds());
+    assert_eq!(n.h.count("PublishConsensusMsg"), 0, "it published no vote of its own");
+    let names = named(&n.h.decided[0]);
+    assert_eq!(names.len(), 3);
+    assert!(!names.contains(&me), "the certificate names the seats that signed");
 }

@@ -188,7 +188,7 @@ restores the old in-memory behavior.
 
 | New troubleshooting | Cause | Fix |
 |---|---|---|
-| `snapshot integrity FAILURE … refusing to run` | snapshot.bin corrupt/hand-edited | wipe that node's home (or `--fresh`); value-sync refills |
+| `snapshot integrity FAILURE … refusing to run` | `snapshot4.bin` damaged or hand-edited | move that one snapshot file out of the node's home and start again; leave everything else in place (the key file, `consensus_state*.bin`, `sign_record.bin`, the block log) |
 | `gap in the block log — stopping replay` | a block file failed to write pre-crash | benign: value-sync fills the gap from peers |
 | `restart-after-rotation: own-signer resume is WS-F` | killed after a key rotation | known WS-F item; restart that one validator `--fresh` if it stalls |
 | Old demo balances look "wrong" after restart | they SURVIVED (that's the feature) | for clean-slate recordings use `--fresh` as always |

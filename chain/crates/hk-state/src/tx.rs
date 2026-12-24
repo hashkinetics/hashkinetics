@@ -92,7 +92,7 @@ pub enum Tx {
         /// P2.4 (public skeleton): bind this unshield to a MandateTree leaf. The
         /// ENVELOPE SENDER must be the leaf's holder; the mandate authorizes the PUBLIC
         /// `fee` amount through the whole ancestor chain (org caps enforced in
-        /// consensus) — while balances and counterparties stay hidden.
+        /// consensus) — while balances, amounts and recipients are not on the chain in the clear.
         #[serde(default)]
         mandate: Option<MandateId>,
         #[serde(with = "serde_bytes_vec")]

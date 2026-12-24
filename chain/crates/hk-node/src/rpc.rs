@@ -4,10 +4,14 @@
 //! or `{"error":"..."}`. Agent-first surface; nothing EVM-shaped.
 //!
 //! Methods:
-//!   hk_chainInfo                              -> {chain_id, height, app_hash,
-//!                                                 signer: {epoch, remaining, capacity},  (R4)
+//!   hk_chainInfo                              -> {chain_id, height, app_hash, set_hash, seats_hash (v0.19.14),
+//!                                                 signer: {epoch, remaining, capacity,  (R4)
+//!                                                          silenced},  (v0.19.14: true while
+//!                                                 this seat signs nothing because a decided
+//!                                                 block is not in its block log)
 //!                                                 process: {rss_bytes, uptime_secs,
 //!                                                           verifier_init_ms,   (R11, v0.17.0)
+//!                                                           proof_check_panics, (v0.19.14)
 //!                                                           disk_free_bytes},   (v0.19.4: free
 //!                                                 bytes on the block log's filesystem; null off-Unix)
 //!                                                 activations: {mandate_asset_from,   (R17, v0.19.6:
@@ -62,7 +66,7 @@
 //!   hk_getBlocks    {before?, limit?<=50}      -> newest-first block list (v0.19.12: plus
 //!                                                 truncated + next_before when the call's byte
 //!                                                 budget ended the page)
-//!   hk_getValidators                           -> the live validator set + power (+ queued set changes)
+//!   hk_getValidators                           -> the live validator set + power (+ queued set changes); v0.19.14: + set_hash, seats_hash
 //!   hk_getPeers                                -> this node's live p2p peer table (N1, v0.15.2):
 //!                                                 {self, count, inbound, outbound, public_addr,
 //!                                                  identified, islands_refused, untagged_refused,
@@ -868,6 +872,16 @@ fn dispatch(method: &str, params: &Value, h: &SharedHandles) -> Value {
     match method {
         "hk_chainInfo" => {
             let (epoch, remaining) = *h.signer_gauge.lock().unwrap_or_else(|e| e.into_inner());
+            // v0.19.14: whether this seat is silenced, read from its sign record before the
+            // chain lock is taken: this handler never holds the record's lock and the chain
+            // lock together.
+            let silenced = h.sign_record.is_silenced();
+            // v0.19.14: the validator set's two digests (`HkValidatorSet::set_hash`,
+            // `seats_hash`), taken over an owned copy of the set with no lock held. The
+            // validator-set lock is released before the chain lock is taken: this handler
+            // never holds both.
+            let set = h.validators.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let (set_hash, seats_hash) = (set.set_hash(), set.seats_hash());
             let chain = h.chain.lock().unwrap_or_else(|e| e.into_inner());
             json!({"result": {
                 "chain_id": h.chain_id,
@@ -880,11 +894,22 @@ fn dispatch(method: &str, params: &Value, h: &SharedHandles) -> Value {
                 "peers": malachitebft_network::hk_peers().len(),
                 "height": chain.height,
                 "app_hash": hex::encode(chain.state_commitment().0),
+                // v0.19.14: the validator set this node holds, by its two digests. `set_hash`
+                // covers every seat's address, root key, operational key, epoch and power;
+                // `seats_hash` covers address, root key and power, so it changes with a seat
+                // or a power and stays the same through key rotations. Nodes that hold the
+                // same set answer the same two values. Neither is part of `app_hash`.
+                "set_hash": hex::encode(set_hash),
+                "seats_hash": hex::encode(seats_hash),
                 // R4: THIS node's consensus-signer leaf budget (the fuse, visible).
                 "signer": {
                     "epoch": epoch,
                     "remaining": remaining,
                     "capacity": hk_crypto::hashsig::CONSENSUS_CAPACITY,
+                    // v0.19.14: true while this seat signs nothing because a decided block
+                    // could not be written to its block log (state.rs `after_block_write`);
+                    // false at all other times, and on a node that holds no seat.
+                    "silenced": silenced,
                 },
                 // U4: the flat envelope fee — policy this node enforces + total burned.
                 "fee": {
@@ -912,6 +937,11 @@ fn dispatch(method: &str, params: &Value, h: &SharedHandles) -> Value {
                     "rss_bytes": crate::state::rss_bytes(),
                     "uptime_secs": crate::state::uptime_secs(),
                     "verifier_init_ms": crate::state::verifier_init_ms(),
+                    // v0.19.14: pool-proof checks of block application that panicked since
+                    // this process started. Each was run once more: one that panicked again
+                    // counted as a proof that does not verify, one that answered is judged by
+                    // that answer (state.rs `GuardedProofVerifier`). 0 on a node that met none.
+                    "proof_check_panics": crate::state::proof_check_panics(),
                     "disk_free_bytes": h.store.as_ref().and_then(|s| crate::state::disk_free_bytes(s.blocks_dir())),
                 },
                 // R17 (v0.19.6) + R18 (2026-10-08): the activation heights THIS binary holds
@@ -1150,8 +1180,8 @@ fn dispatch(method: &str, params: &Value, h: &SharedHandles) -> Value {
 
         // ---- P3.0b explorer surface ----
         "hk_nullifierSpent" => match param_h256(params, "nullifier") {
-            // Wallets use this to tell spent notes from live ones (a nullifier reveals
-            // nothing by itself — it is unlinkable to any commitment without nk).
+            // Wallets use this to tell spent notes from live ones (a nullifier is a
+            // one-way tag: it cannot be computed without nk).
             // P6: `asset` (optional) selects the pool; absent = the legacy pool.
             Some(nf) => {
                 let chain = h.chain.lock().unwrap_or_else(|e| e.into_inner());
@@ -1166,7 +1196,11 @@ fn dispatch(method: &str, params: &Value, h: &SharedHandles) -> Value {
             None => json!({"error": "nullifier must be 64-char hex"}),
         },
         "hk_getValidators" => {
-            let vs = h.validators.lock().unwrap_or_else(|e| e.into_inner());
+            // v0.19.14: one owned copy of the set for the whole answer, and its two digests
+            // (the values `hk_chainInfo` answers), taken with no lock held. The validator-set
+            // lock is released before the queue lock and the chain lock are taken.
+            let vs = h.validators.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let (set_hash, seats_hash) = (vs.set_hash(), vs.seats_hash());
             let queued = h.pending_set_changes.lock().unwrap_or_else(|e| e.into_inner());
             let height = h.chain.lock().unwrap_or_else(|e| e.into_inner()).height;
             let total = vs.total_voting_power();
@@ -1183,6 +1217,9 @@ fn dispatch(method: &str, params: &Value, h: &SharedHandles) -> Value {
             json!({"result": {
                 "count": vs.len(),
                 "total_power": total,
+                // v0.19.14: the two digests of exactly the set listed in `validators`.
+                "set_hash": hex::encode(set_hash),
+                "seats_hash": hex::encode(seats_hash),
                 "founding_power": founding,
                 "external_power": total.saturating_sub(founding),
                 "quorum_power": quorum,
@@ -4440,5 +4477,117 @@ mod v0_19_13_tests {
         let r = submit_bundle(&params, true, &chain, &queue, &slot);
         assert_eq!(r["result"]["accepted"], json!(true), "{r}");
         assert_eq!(queue.lock().unwrap().len(), 1);
+    }
+}
+
+/// v0.19.14: the validator set's two digests in `hk_chainInfo` and `hk_getValidators`.
+///
+/// Run: `cargo test --offline -p hk-node v0_19_14_set_hash -- --nocapture`
+#[cfg(test)]
+mod v0_19_14_set_hash_tests {
+    use super::*;
+    use hk_consensus::{HkPub, HkValidator};
+
+    /// A seat with made-up keys (no LMS key generation).
+    fn seat(tag: u8, power: u64) -> HkValidator {
+        HkValidator::new(vec![tag; 48], HkPub(vec![tag; 60]), power)
+    }
+
+    /// Both methods answer the two digests of the set the node holds, the same values from
+    /// both, beside what they answered before, and `validators[]` is listed in the order the
+    /// digests are taken over. When the set changes, both answers follow it: a key rotation
+    /// moves `set_hash` only, a seat that leaves moves both.
+    /// Caught mutant: leave a field out of either answer, answer one digest under the other's
+    /// name, or take the digests from another set than the one the handles hold.
+    #[test]
+    #[allow(non_snake_case)]
+    fn hk_chainInfo_and_hk_getValidators_answer_the_digests_of_the_set_the_node_holds() {
+        let h = SharedHandles::for_tests(hk_state::State::default());
+        let set = HkValidatorSet::new([seat(1, 4), seat(2, 4), seat(3, 1)]);
+        *h.validators.lock().unwrap() = set.clone();
+        let (set_hash, seats_hash) = (hex::encode(set.set_hash()), hex::encode(set.seats_hash()));
+        assert_ne!(set_hash, seats_hash);
+
+        let info = dispatch("hk_chainInfo", &json!({}), &h);
+        let vals = dispatch("hk_getValidators", &json!({}), &h);
+        for r in [&info["result"], &vals["result"]] {
+            assert_eq!(r["set_hash"], json!(set_hash), "{r}");
+            assert_eq!(r["seats_hash"], json!(seats_hash), "{r}");
+        }
+        // what they answered before is still there
+        assert_eq!(info["result"]["height"], json!(0), "{info}");
+        assert!(info["result"]["app_hash"].is_string(), "{info}");
+        assert_eq!(vals["result"]["count"], json!(3), "{vals}");
+        assert_eq!(vals["result"]["total_power"], json!(9), "{vals}");
+        // the seats are listed in the order the digests are taken over
+        let listed: Vec<String> = vals["result"]["validators"]
+            .as_array()
+            .expect("validators[]")
+            .iter()
+            .map(|v| v["address"].as_str().expect("address").to_string())
+            .collect();
+        let held: Vec<String> = set.iter().map(|v| v.address.to_string()).collect();
+        assert_eq!(listed, held);
+
+        // a seat rotates its key: both answers follow, `set_hash` moves and `seats_hash` stays
+        let rotated = set.rotate_operational_key(&seat(3, 1).address, HkPub(vec![9u8; 60]));
+        *h.validators.lock().unwrap() = rotated.clone();
+        let info = dispatch("hk_chainInfo", &json!({}), &h);
+        let vals = dispatch("hk_getValidators", &json!({}), &h);
+        assert_ne!(info["result"]["set_hash"], json!(set_hash), "{info}");
+        for r in [&info["result"], &vals["result"]] {
+            assert_eq!(r["set_hash"], json!(hex::encode(rotated.set_hash())), "{r}");
+            assert_eq!(r["seats_hash"], json!(seats_hash), "{r}");
+        }
+
+        // a seat leaves: both digests move, in both answers
+        let fewer = HkValidatorSet::new([seat(1, 4), seat(2, 4)]);
+        *h.validators.lock().unwrap() = fewer.clone();
+        let info = dispatch("hk_chainInfo", &json!({}), &h);
+        let vals = dispatch("hk_getValidators", &json!({}), &h);
+        for r in [&info["result"], &vals["result"]] {
+            assert_eq!(r["set_hash"], json!(hex::encode(fewer.set_hash())), "{r}");
+            assert_eq!(r["seats_hash"], json!(hex::encode(fewer.seats_hash())), "{r}");
+            assert_ne!(r["seats_hash"], json!(seats_hash), "{r}");
+        }
+    }
+}
+
+/// v0.19.14: what `hk_chainInfo` says about this process's proof checks and about the
+/// silence of its seat.
+///
+/// Run: `cargo test --offline -p hk-node v0_19_14 -- --nocapture`
+#[cfg(test)]
+mod v0_19_14_tests {
+    use super::*;
+    use crate::mempool::test_fixtures::*;
+
+    /// `hk_chainInfo.process.proof_check_panics` is a number: the pool-proof checks of block
+    /// application that panicked since this process started (each counted once and run once more).
+    /// Caught mutant: take the `proof_check_panics` key out of the `process` object.
+    #[test]
+    #[allow(non_snake_case)]
+    fn hk_chainInfo_names_the_count_of_proof_checks_that_panicked() {
+        let h = SharedHandles::for_tests(mini_chain(1));
+        let r = dispatch("hk_chainInfo", &json!({}), &h);
+        assert!(r["result"]["process"]["proof_check_panics"].is_u64(), "{r}");
+    }
+
+    /// `hk_chainInfo.signer.silenced` follows the seat's sign record: false, true while the
+    /// record is silenced, false again when the silence is lifted; the signer's other fields
+    /// stay beside it.
+    /// Caught mutant: answer a fixed value under `silenced`, or leave the key out.
+    #[test]
+    #[allow(non_snake_case)]
+    fn hk_chainInfo_says_whether_the_seat_is_silenced() {
+        let h = SharedHandles::for_tests(mini_chain(1));
+        let silenced = |h: &SharedHandles| dispatch("hk_chainInfo", &json!({}), h)["result"]["signer"]["silenced"].clone();
+        assert_eq!(silenced(&h), json!(false));
+        assert!(h.sign_record.silence());
+        assert_eq!(silenced(&h), json!(true));
+        let signer = dispatch("hk_chainInfo", &json!({}), &h)["result"]["signer"].clone();
+        assert!(signer["epoch"].is_u64() && signer["remaining"].is_u64() && signer["capacity"].is_u64(), "{signer}");
+        assert!(h.sign_record.lift_silence().was_silenced());
+        assert_eq!(silenced(&h), json!(false));
     }
 }

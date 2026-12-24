@@ -22,7 +22,7 @@ use crate::state::HkApp;
 /// the position the file carried, leaf 0 of a fresh tree when no file existed, or used up (a
 /// file at the end of its tree, or a damaged or foreign file the attach retired, which `HkPriv`
 /// also logs as one `error!` line; `hk_crypto::hashsig::HashSigner::attach_persistence_with_floor`).
-/// Both call sites attach `consensus_state.bin`, the master seed's epoch-0 tree; a validator
+/// `start` attaches `consensus_state.bin`, the master seed's epoch-0 tree; a validator
 /// whose key has rotated moves to its epoch's file once the chain state is restored
 /// (`HkApp::adopt_epoch_signer`), so the line says which tree it describes.
 fn log_signer_attached(sk: &HkPriv, state_file: &std::path::Path, state_file_existed: bool) {
@@ -48,19 +48,125 @@ fn log_signer_attached(sk: &HkPriv, state_file: &std::path::Path, state_file_exi
     );
 }
 
+/// v0.19.14: one `hk-node start` per validator home. The operational signer keeps its place in
+/// the one-time tree in memory and reads the state file only when it attaches, so a home is
+/// run by exactly one process. `start` takes an exclusive advisory lock on `<HOME>/signer.lock`
+/// before the signer attaches and holds it until the process ends; while it is held, a second
+/// `start` on the same home is refused. The operating system releases the lock when the process
+/// ends, however it ends, so nothing is left to clean up. The lock is per host: it does
+/// not see the same home started on another machine, nor a copy of the home. When taking the
+/// lock fails for any reason other than a held lock (as on a file system that cannot lock),
+/// the node says so once and starts (the rule is then the operator's to keep). The lock is
+/// the file itself: an operator must never delete `signer.lock` while a node runs on the home.
+pub(crate) fn lock_home(home: &std::path::Path) -> eyre::Result<()> {
+    let path = home.join("signer.lock");
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        // The lock file is the owner's alone: no other local user can open it to hold the lock.
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(&path).map_err(|e| eyre::eyre!("{}", lock_open_error(&path, &e)))?;
+    match file.try_lock() {
+        Ok(()) => {
+            // Held for the life of the process: this handle is never closed.
+            std::mem::forget(file);
+            info!(lock = %path.display(), "home locked: no second hk-node start on this home on this host while this process runs");
+            Ok(())
+        }
+        Err(std::fs::TryLockError::WouldBlock) => eyre::bail!(
+            "another hk-node process is running on this home ({}): a validator home runs in \
+             exactly one process. Stop that process first, and never run a copy of a home beside it.",
+            home.display()
+        ),
+        Err(std::fs::TryLockError::Error(e)) => {
+            tracing::warn!(
+                %e,
+                lock = %path.display(),
+                "the home cannot be locked on this file system — make sure no second process runs this home"
+            );
+            Ok(())
+        }
+    }
+}
+
+/// v0.19.14: why the home lock could not be opened. A lock file that this node's user may not
+/// open is named with the two causes that keep a user out (the file, or the home, belongs to
+/// another user; or the file's mode), with what to do.
+fn lock_open_error(path: &std::path::Path, e: &std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::PermissionDenied {
+        format!(
+            "cannot open the home lock {}: {e}. This node's user may not open the lock file: it, or \
+             the home, belongs to another user than the one this node runs as (as when a node was \
+             started on this home as that user before), or its mode keeps this user out. \
+             Run the node as the user that owns the home, or give the lock file to this node's user \
+             (chown) while no node runs on the home. Never delete the lock file while a node runs \
+             on the home",
+            path.display()
+        )
+    } else {
+        format!("cannot open the home lock {}: {e}", path.display())
+    }
+}
+
+/// v0.19.14: the switches made for throwaway runs and benches, as the environment `var` sets
+/// them: no store at all, a mempool log that is not synced, a window of decided heights with
+/// no bound, one commit made to fail (the devnet gate's
+/// `HK_DEVNET_FAIL_COMMIT_AT`, state.rs). On a network that pins its proof system (a real network: the same signal the
+/// verifier check in `start` uses) a node refuses to start with one of them set, unless `HK_ALLOW_DEVNET_SWITCHES=1`
+/// says the operator means it. `HK_NO_PERSIST` and `HK_DEVNET_FAIL_COMMIT_AT` are named when
+/// they are set at all (the second whatever its value, also one the node reads as no height),
+/// the other two at the value `0`, where the node acts on them.
+/// The fifth is the rotation demo's trigger, `HK_ROTATE_EVERY`: with it a seat issues a key
+/// rotation every so many heights, so its blocks carry a certificate and its home takes a
+/// new signer state file each time. It is named at a number above 0, where the node acts on
+/// it. `HK_MIN_BLOCK_INTERVAL_MS` (how long a round-0 proposer waits; `0` is the bench value)
+/// is not on the list: it changes when this node proposes, and nothing of what a node
+/// writes, checks or signs.
+fn devnet_switches_set(var: impl Fn(&str) -> Option<String>) -> Vec<&'static str> {
+    let mut set = Vec::new();
+    if var("HK_NO_PERSIST").is_some() {
+        set.push("HK_NO_PERSIST");
+    }
+    if var("HK_WAL_FSYNC").as_deref() == Some("0") {
+        set.push("HK_WAL_FSYNC=0");
+    }
+    if var("HK_DECIDED_WINDOW").and_then(|v| v.parse::<u64>().ok()) == Some(0) {
+        set.push("HK_DECIDED_WINDOW=0");
+    }
+    if var("HK_DEVNET_FAIL_COMMIT_AT").is_some() {
+        set.push("HK_DEVNET_FAIL_COMMIT_AT");
+    }
+    if var("HK_ROTATE_EVERY").and_then(|v| v.parse::<u64>().ok()).is_some_and(|n| n > 0) {
+        set.push("HK_ROTATE_EVERY");
+    }
+    set
+}
+
 #[derive(Clone)]
 pub struct App {
     pub home_dir: PathBuf,
     pub start_height: Option<HkHeight>,
-    /// Filled by `get_signing_provider` when the engine builds the consensus signer; read
-    /// back in `start` to hand HkApp a handle to the SAME signer for live key rotation.
-    /// Shared across clones (Arc), so the clone the engine uses writes what `start` reads.
+    /// Filled by `start` before it starts the engine; `get_signing_provider` hands the engine
+    /// this same signer, and HkApp holds it for live key rotation. Shared across clones (Arc),
+    /// so the clone the engine uses reads what `start` wrote.
     rotation_slot: Arc<Mutex<Option<HkPriv>>>,
+    /// v0.19.14: this seat's sign record, opened by `start` before it starts the engine and
+    /// handed to the engine's provider beside the signer (`get_signing_provider`); HkApp holds
+    /// the same record and closes a height in it when the height is decided.
+    record_slot: Arc<Mutex<Option<hk_consensus::SignRecord>>>,
 }
 
 impl App {
     pub fn new(home_dir: PathBuf, start_height: Option<HkHeight>) -> Self {
-        Self { home_dir, start_height, rotation_slot: Arc::new(Mutex::new(None)) }
+        Self {
+            home_dir,
+            start_height,
+            rotation_slot: Arc::new(Mutex::new(None)),
+            record_slot: Arc::new(Mutex::new(None)),
+        }
     }
 
     fn config_path(&self) -> PathBuf {
@@ -148,21 +254,27 @@ impl Node for App {
         serde_json::from_str(&raw).map_err(Into::into)
     }
 
-    fn get_signing_provider(&self, private_key: HkPriv) -> Self::SigningProvider {
-        // Prefer the operational signer `start` pre-built and stashed — a shared handle so
-        // the engine's provider and HkApp advance the SAME tree (single writer + live
-        // rotation). Fall back to building one if ever called first (keeps the trait total).
-        // Either way the signer owns the durable state file (reserve-then-sign).
-        let sk = self.rotation_slot.lock().unwrap().clone().unwrap_or_else(|| {
-            let path = self.home_dir.join("consensus_state.bin");
-            // The directory entry itself, as the attach decides it (`Path::exists` answers
-            // false on any metadata error and for a dangling link).
-            let state_file_existed = std::fs::symlink_metadata(&path).is_ok();
-            let sk = private_key.into_persistent(path.clone());
-            log_signer_attached(&sk, &path, state_file_existed);
-            sk
-        });
-        HkSigningProvider::new(sk)
+    fn get_signing_provider(&self, _private_key: HkPriv) -> Self::SigningProvider {
+        // The operational signer `start` built and stashed — a shared handle, so the engine's
+        // provider and HkApp advance the SAME tree (single writer + live rotation), and the
+        // signer owns the durable state file (reserve-then-sign). v0.19.14: the provider is
+        // always the handle `start` stashed before it starts the engine, its only caller: one
+        // tree, one signer, one writer of the state file.
+        let sk = self
+            .rotation_slot
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("`start` stashes the operational signer before the engine asks for its provider");
+        // v0.19.14: and on this seat's sign record, which `start` opened from the home: the
+        // engine never signs a vote or a proposal the record does not allow.
+        let record = self
+            .record_slot
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("`start` opens the sign record before the engine asks for its provider");
+        HkSigningProvider::with_record(sk, record)
     }
 
     fn load_genesis(&self) -> eyre::Result<Self::Genesis> {
@@ -171,6 +283,8 @@ impl Node for App {
     }
 
     async fn start(&self) -> eyre::Result<Handle> {
+        // v0.19.14: one process per home, before anything of the signer is read (`lock_home`).
+        lock_home(&self.home_dir)?;
         let config = self.load_config()?;
         let span = tracing::error_span!("node", moniker = %config.moniker);
         let _enter = span.enter();
@@ -181,6 +295,35 @@ impl Node for App {
             rpc_frame_bytes = config.consensus.p2p.rpc_max_size.0,
             "Value-sync response budget in effect"
         );
+
+        // v0.19.14: the genesis is read here, before the key and the signer, so that a start
+        // which is refused for its switches (below) has touched nothing of either.
+        let genesis = self.load_genesis()?;
+        // v0.19.14: which `HK_*` variables this process was started with, by name only (a
+        // value can be a secret), so the node's log shows what was set.
+        let mut overrides: Vec<String> = std::env::vars_os()
+            .filter_map(|(k, _)| k.into_string().ok())
+            .filter(|k| k.starts_with("HK_"))
+            .collect();
+        overrides.sort();
+        info!(?overrides, "HK_ environment variables set for this process (names only)");
+        // v0.19.14: the throwaway-run switches are refused on a pinned network
+        // (`devnet_switches_set`).
+        let switches = devnet_switches_set(|k| std::env::var(k).ok());
+        if !switches.is_empty() && genesis.vk_pins.is_some() {
+            let meant = std::env::var("HK_ALLOW_DEVNET_SWITCHES").map(|v| v == "1").unwrap_or(false);
+            if !meant {
+                eyre::bail!(
+                    "this network pins its proof system (genesis.vk_pins) and {} set: these \
+                     switches are for throwaway runs and benches, not for a node of a real \
+                     network. Remove {} from the environment (the unit file) and start again. \
+                     HK_ALLOW_DEVNET_SWITCHES=1 overrides for a deliberate experiment.",
+                    if switches.len() == 1 { format!("{} is", switches[0]) } else { format!("{} are", switches.join(", ")) },
+                    if switches.len() == 1 { "it" } else { "them" },
+                );
+            }
+            tracing::warn!(?switches, "throwaway-run switches are in effect on a pinned network (HK_ALLOW_DEVNET_SWITCHES=1)");
+        }
 
         let private_key_file = self.load_private_key_file()?;
         let private_key = self.load_private_key(private_key_file);
@@ -202,8 +345,6 @@ impl Node for App {
         let set_history: hk_consensus::SetHistory = Default::default();
         let ctx = HkContext::with_history(set_history.clone());
 
-        let genesis = self.load_genesis()?;
-
         // Genesis-gate: our genesis digest IS our network identity. Hash the EXACT
         // genesis bytes (SHA-256 == the published `sha256sum genesis.json` fingerprint)
         // and hand it to the network layer BEFORE the engine spawns, so identify
@@ -217,6 +358,40 @@ impl Node for App {
             d
         };
         malachitebft_network::hk_set_genesis_digest(genesis_digest);
+        // v0.19.14: this seat's sign record (`hk_consensus::sign_record`), from
+        // `<HOME>/sign_record.bin`. It belongs to this seat on this network; a file that is
+        // damaged, cannot be read or belongs elsewhere stops the start here, before the engine
+        // exists. The engine's provider asks it before every vote and proposal signature. A
+        // run that keeps nothing (`HK_NO_PERSIST`: no store, the chain starts at its first
+        // height again) keeps its record in memory too.
+        let record_path = self.home_dir.join("sign_record.bin");
+        let sign_record = if std::env::var("HK_NO_PERSIST").is_ok() {
+            info!("HK_NO_PERSIST set: the sign record is kept in memory for this run");
+            hk_consensus::SignRecord::in_memory()
+        } else {
+            let found = std::fs::symlink_metadata(&record_path).is_ok();
+            let record = hk_consensus::SignRecord::open(
+                record_path.clone(),
+                hk_consensus::sign_record::seat_id(&genesis_digest, address.as_bytes()),
+            )
+            .map_err(|e| eyre::eyre!("{e}"))?;
+            let (height, places) = record.stands_at();
+            if found {
+                info!(
+                    file = %record_path.display(),
+                    height,
+                    places,
+                    "sign record read: this seat signs nothing below this height, and each round and step of it for one message only"
+                );
+            } else {
+                info!(
+                    file = %record_path.display(),
+                    "no sign record in this home yet: it is written with this seat's first signature"
+                );
+            }
+            record
+        };
+        *self.record_slot.lock().unwrap() = Some(sign_record.clone());
         // N1 (v0.15.2): advertise our version to peers too (identify agent tag), and
         // remember our own libp2p id so `hk_getPeers` can name it.
         malachitebft_network::hk_set_node_version(crate::NODE_VERSION);
@@ -318,6 +493,9 @@ impl Node for App {
             &genesis,
             private_key_file,
             op_handle,
+            // v0.19.14: the same sign record the engine's provider asks; `commit` closes a
+            // decided height in it.
+            sign_record,
             self.home_dir.clone(),
             set_history,
             pool_verifier,
@@ -388,5 +566,135 @@ impl Node for App {
     async fn run(self) -> eyre::Result<()> {
         let handles = self.start().await?;
         handles.app.await.map_err(Into::into)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// v0.19.14: the first lock of a home is taken and held; a second one on the same home is
+    /// refused while it is held; another home is free.
+    /// Caught mutant: drop the `try_lock` (answer `Ok` after the open) and the `expect_err` fails.
+    #[test]
+    fn a_home_is_locked_once_and_another_home_is_free() {
+        let base = std::env::temp_dir().join(format!("hk_home_lock_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (a, b) = (base.join("a"), base.join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+
+        lock_home(&a).expect("the first lock of a home is taken");
+        assert!(a.join("signer.lock").exists(), "the lock is a file in the home");
+        let refused = lock_home(&a).expect_err("a second lock of the same home is refused");
+        assert!(refused.to_string().contains("another hk-node process"), "{refused}");
+        lock_home(&b).expect("another home is free");
+
+        // A home that does not exist cannot be opened: an error, not a start without a lock.
+        assert!(lock_home(&base.join("missing")).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// v0.19.14: a home lock this node's user may not open is named with what keeps a user
+    /// out (the file, or the home, belongs to another user, or the file's mode) and with what
+    /// to do; any other failure of the open keeps the plain message.
+    /// Caught mutant: give the plain message for every failure and the second assertion fails.
+    #[test]
+    fn a_home_lock_of_another_user_is_named_with_what_to_do() {
+        let path = std::path::Path::new("home/signer.lock");
+        let denied = lock_open_error(path, &std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        assert!(denied.starts_with("cannot open the home lock home/signer.lock: "), "{denied}");
+        assert!(denied.contains("belongs to another user"), "{denied}");
+        assert!(denied.contains("or its mode keeps this user out"), "{denied}");
+        assert!(denied.contains("Run the node as the user that owns the home"), "{denied}");
+        assert!(denied.contains("Never delete the lock file while a node runs on the home"), "{denied}");
+        let missing = lock_open_error(path, &std::io::Error::from(std::io::ErrorKind::NotFound));
+        assert!(missing.starts_with("cannot open the home lock home/signer.lock: "), "{missing}");
+        assert!(!missing.contains("another user"), "{missing}");
+
+        // Through `lock_home`, on a lock file whose mode lets nobody open it. (A user that
+        // may open any file is not refused, and takes the lock.)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let home = std::env::temp_dir().join(format!("hk_home_lock_owner_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            std::fs::create_dir_all(&home).unwrap();
+            let lock = home.join("signer.lock");
+            std::fs::write(&lock, b"").unwrap();
+            std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if let Err(refused) = lock_home(&home) {
+                assert!(refused.to_string().contains("belongs to another user"), "{refused}");
+                assert!(lock.exists(), "the lock file is left as it is");
+            }
+            let _ = std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o600));
+            let _ = std::fs::remove_dir_all(&home);
+        }
+    }
+
+    /// v0.19.14: `HK_NO_PERSIST` and `HK_DEVNET_FAIL_COMMIT_AT` are named when they are set at
+    /// all, `HK_WAL_FSYNC` and `HK_DECIDED_WINDOW` only at the value `0`, `HK_ROTATE_EVERY`
+    /// only at a number above 0, and `HK_MIN_BLOCK_INTERVAL_MS` at no value.
+    /// Caught mutant: read `HK_WAL_FSYNC` or `HK_DECIDED_WINDOW` as "set" and the two
+    /// assertions on their other values fail; leave `HK_ROTATE_EVERY` out and its first
+    /// assertion fails.
+    #[test]
+    fn the_throwaway_switches_are_named_as_the_node_reads_them() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
+        };
+        assert!(devnet_switches_set(env(&[])).is_empty());
+        assert_eq!(devnet_switches_set(env(&[("HK_NO_PERSIST", "")])), vec!["HK_NO_PERSIST"]);
+        assert_eq!(
+            devnet_switches_set(env(&[("HK_NO_PERSIST", "1"), ("HK_WAL_FSYNC", "0"), ("HK_DECIDED_WINDOW", "0")])),
+            vec!["HK_NO_PERSIST", "HK_WAL_FSYNC=0", "HK_DECIDED_WINDOW=0"]
+        );
+        // The gate's failing commit is named whatever its value.
+        assert_eq!(devnet_switches_set(env(&[("HK_DEVNET_FAIL_COMMIT_AT", "12")])), vec!["HK_DEVNET_FAIL_COMMIT_AT"]);
+        assert_eq!(devnet_switches_set(env(&[("HK_DEVNET_FAIL_COMMIT_AT", "")])), vec!["HK_DEVNET_FAIL_COMMIT_AT"]);
+        // Values the node does not act on: the mempool log stays synced, the window bounded.
+        assert!(devnet_switches_set(env(&[("HK_WAL_FSYNC", "1"), ("HK_DECIDED_WINDOW", "512")])).is_empty());
+        assert!(devnet_switches_set(env(&[("HK_WAL_FSYNC", ""), ("HK_DECIDED_WINDOW", "none")])).is_empty());
+        // The rotation demo's trigger is named at a number above 0, where the node acts on it,
+        // and stands last in the list.
+        assert_eq!(devnet_switches_set(env(&[("HK_ROTATE_EVERY", "30")])), vec!["HK_ROTATE_EVERY"]);
+        assert_eq!(
+            devnet_switches_set(env(&[("HK_ROTATE_EVERY", "1"), ("HK_NO_PERSIST", "1")])),
+            vec!["HK_NO_PERSIST", "HK_ROTATE_EVERY"]
+        );
+        assert!(devnet_switches_set(env(&[("HK_ROTATE_EVERY", "0")])).is_empty());
+        assert!(devnet_switches_set(env(&[("HK_ROTATE_EVERY", "often")])).is_empty());
+        // The block-time floor is not on the list, at the bench value either.
+        assert!(devnet_switches_set(env(&[("HK_MIN_BLOCK_INTERVAL_MS", "0")])).is_empty());
+    }
+
+    /// v0.19.14: the provider the engine is given asks the very record `start` opened: what
+    /// one handle admits, the provider's record holds, and a height closed through the
+    /// node's handle is closed for the provider.
+    /// Caught mutant: build the provider with `HkSigningProvider::new` and the second
+    /// assertion fails.
+    #[test]
+    fn the_engines_provider_asks_the_record_start_opened() {
+        use hk_consensus::sign_record::{Allowed, Refusal, Step};
+        std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(|| {
+                let app = App::new(std::env::temp_dir(), None);
+                let record = hk_consensus::SignRecord::in_memory();
+                *app.rotation_slot.lock().unwrap() = Some(HkPriv::from_seed([0x61u8; 32]));
+                *app.record_slot.lock().unwrap() = Some(record.clone());
+                // A clone of the app, as the engine holds one.
+                let provider = app.clone().get_signing_provider(HkPriv::from_seed([0x62u8; 32]));
+                assert_eq!(record.admit(5, 0, Step::Prevote, false, [1u8; 32]), Ok(Allowed::New));
+                assert_eq!(provider.record().stands_at(), (5, 1));
+                record.close_height(5);
+                assert_eq!(
+                    provider.record().admit(5, 0, Step::Prevote, false, [1u8; 32]),
+                    Err(Refusal::BelowHeight { record_height: 6 })
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

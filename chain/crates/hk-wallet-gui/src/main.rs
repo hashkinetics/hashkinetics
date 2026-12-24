@@ -751,8 +751,8 @@ impl eframe::App for App {
                         if cur.pool_eligible {
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "Post-quantum shielded pool of {}: amounts and parties are hidden; proofs are made on the public prover \
-                                     (each one takes a while). The network fee is paid from your test-unit balance.",
+                                    "Post-quantum shielded pool of {}: payments inside the pool show your account, not amounts or recipients in the clear; shield and unshield show the amount, and an unshield shows the account it pays; proofs are made on the public prover \
+                                     (each one takes a while). The chain's STARK proofs are not zero-knowledge (SP1's documentation), so a proof can reveal some information about the transaction it proves. The network fee is paid from your test-unit balance.",
                                     cur.symbol
                                 ))
                                 .color(DIM)

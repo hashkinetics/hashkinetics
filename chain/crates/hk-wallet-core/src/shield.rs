@@ -584,7 +584,7 @@ impl Wallet {
                 stealth_ct: out.stealth_ct.clone(),
                 stealth_ct2: change_ct,
             },
-            &format!("Paid {} {} shielded ✓ — the chain saw one nullifier and two commitments; who paid whom is invisible", a.fmt(amount), a.symbol),
+            &format!("Paid {} {} shielded ✓ — the chain saw your account, one nullifier, two commitments and a proof; not the amount, the recipient or the memo in the clear. The chain's STARK proofs are not zero-knowledge (SP1's documentation), so a proof can reveal some information about the transaction it proves", a.fmt(amount), a.symbol),
         )
     }
 

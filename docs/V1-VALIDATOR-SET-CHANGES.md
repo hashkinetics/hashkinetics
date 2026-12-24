@@ -24,7 +24,7 @@ No coordinator key, no new genesis field. The seats that hold the chain today vo
 
 ## 3 · Operator runbook (testnet-1)
 
-The founder seats are `hk-val-0/1/2` and `hk-gateway`. Before G1 (four seats at power 1) approvals from any three admitted a seat (3·3 = 9 > 2·4 = 8); since G1 (height 110,000, founding seats at power 4 — §6) the four founding approvals carried every admission up to seat #11 (2026-09-12). Seven external seats were admitted this way between 2026-09-05 and 2026-09-12 (#5–#11). Approval is checked against the CURRENT set (§6), so 16 of 23 would still pass #12; admitting the ninth external seat (#13, when the set holds 24 and 16 of 24 is exactly ⅔) is the first the rule forces — by policy every admission from #12 on carries at least one external seat's approval — the first external co-signer accepted the role on 2026-09-11; the founders never raise their own weight by certificate. Every step below is offline except the last.
+The founder seats are the four genesis seats (`genesis: true` in `hk_getValidators`). Before G1 (four seats at power 1) approvals from any three admitted a seat (3·3 = 9 > 2·4 = 8); since G1 (height 110,000, founding seats at power 4 — §6) the four founding approvals carried every admission up to seat #11 (2026-09-12). Seven external seats were admitted this way between 2026-09-05 and 2026-09-12 (#5–#11). Approval is checked against the CURRENT set (§6): founding approvals alone pass an admission while `hk_getValidators` on the public RPC `https://rpc.hashkinetics.org` answers `founders_alone_decide: true`, and the table in §6 gives the arithmetic (at total power 24, 16 of 24 is exactly ⅔ and no longer passes) — by policy every admission after seat #11 (2026-09-12) carries at least one external seat's approval — the first external co-signer accepted the role on 2026-09-11; the founders never raise their own weight by certificate. Every step below is offline except the last.
 
 ```bash
 # 0 · the candidate ran `hk-node keygen` and sent validator.json (public halves only)
@@ -48,7 +48,7 @@ curl -s -X POST http://127.0.0.1:26000 -d '{"method":"hk_getValidators","params"
 
 Receipt of a seat: `hk_getValidators.count` up by one on every node at the same height; the candidate's `hk_chainInfo.signer.remaining` starts **falling** (leaves are only spent by signing; an observer's never moves); its log line `THIS NODE now holds a voting seat`. Removal mirrors it (`--remove <root_pk hex>`; the departing seat may approve its own removal — it counts toward the ⅔ while it is seated).
 
-**Discipline.** One change at a time on the live network; wait for the receipt before the next. Never approve a body you did not read (`set-change.json` is plain JSON: chain id, change, window). The candidate's node must be at the tip and on our `app_hash` **before** the window opens; a seated node that is not running costs liveness — at power 1 per seat, ⅔ of 5 is 4 and ⅔ of 6 is 5, so one absent seat is survivable, two are not. `hk_getValidators.max_absent_power` says how much power may be absent right now; after G1 (§6) the founding seats carry the line themselves.
+**Discipline.** One change at a time on the live network; wait for the receipt before the next. Never approve a body you did not read (`set-change.json` is plain JSON: chain id, change, window). The candidate's node must be at the tip and on our `app_hash` **before** the window opens; a seated node that is not running costs liveness — at power 1 per seat, ⅔ of 5 is 4 and ⅔ of 6 is 5, so one absent seat is survivable, two are not. `hk_getValidators.max_absent_power` says how much power may be absent right now; after G1 (§6) the founding seats carry the line themselves while `founders_alone_decide` in the same answer is `true`.
 
 ## 4 · Files
 
@@ -76,7 +76,7 @@ Voting power was 1 per seat until v0.18.0; from testnet-1 height 110,000 the fou
 | 0 | 16 | 11 | yes (3 of 4 suffice) | yes | 5 |
 | 2 (2026-09-06, when this was written) | 18 | 13 | yes — all four; 3 founders + 1 external also | yes (16 > 12) | 5 |
 | 3 (2026-09-07, after seat #7) | 19 | 13 | yes — all four; 3 + 1 also | yes | 6 |
-| 7 (**today, 2026-09-14** — seats #5–#11) | 23 | 16 | yes — all four | yes (3·16 = 48 > 46) | 7 |
+| 7 (2026-09-14 — seats #5–#11) | 23 | 16 | yes — all four | yes (3·16 = 48 > 46) | 7 |
 | 8 | 24 | 17 | **no** (16 < 17) | **no** (48 = 48) | 7 |
 
 So weight 4 holds strict > ⅔ up to **seven** external seats of power 1; the eighth seat, or any earlier handover, is a `SetPower` certificate, never a binary. What the founders give up: one founding seat absent **and** every external seat absent still halts the chain (12 of 18 is not > ⅔) — the founding fleet keeps its four seats up as it always has; what nobody can do any more: stall the chain or block a change by switching off external machines.

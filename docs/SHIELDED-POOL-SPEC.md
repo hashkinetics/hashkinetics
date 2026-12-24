@@ -39,7 +39,7 @@ build witness ─► hk-prove (GPU) ─► STARK verified IN-CONSENSUS          
 Design lineage: Zcash-style note/nullifier UTXO semantics, Penumbra-style incremental
 tree thinking — rebuilt on a **pure hash-based spend-authority stack** (WOTS one-time keys
 under Merkle spend trees; no elliptic curves anywhere near value) with **ML-KEM-768 for
-confidentiality only** and **raw hash-based STARKs** (no pairing wraps — finding F1).
+confidentiality only** and **raw hash-based STARKs** (no pairing wraps — finding F1). The chain verifies raw SP1 STARK proofs, and SP1's security-model documentation states that these proofs are not zero-knowledge; only SP1's Groth16 and PLONK wraps are, and the chain does not use them because pairings are not post-quantum. A proof can therefore reveal some information about the transaction it proves.
 
 ## 2 · Primitives and domain separation
 

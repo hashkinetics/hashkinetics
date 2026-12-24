@@ -1,5 +1,5 @@
 use crate::handle::driver::apply_driver_input;
-use crate::handle::vote::verify_signed_vote;
+use crate::handle::vote::{journal_and_apply_vote, verify_signed_vote};
 use crate::prelude::*;
 
 use super::signature::{verify_polka_certificate, verify_round_certificate};
@@ -10,7 +10,10 @@ use super::signature::{verify_polka_certificate, verify_round_certificate};
 /// 1. Validating that the certificate's height matches the current state height
 /// 2. Retrieving and verifying the validator set for the given height
 /// 3. Verifying the polka certificate's validity using the validator set
-/// 4. Applying the certificate to the consensus state if valid
+/// 4. HK (v0.19.14): if valid, taking its prevotes one by one: a prevote whose validator has
+///    none recorded for that round is verified on its own and, when it passes, written to
+///    the log (WAL) and applied (`journal_and_apply_vote`)
+/// 5. Applying the certificate to the consensus state if valid
 ///
 /// Note: The certificate is sent to the driver as a single input to make sure a
 /// `ProposalAndPolka...` input is generated and sent to the state machine
@@ -52,8 +55,66 @@ where
     .await?;
 
     if let Err(e) = validity {
-        warn!(?certificate, "Invalid polka certificate: {e}");
+        // HK (v0.19.14): a certificate that fails its check is named by its height, its
+        // round and the number of its signatures; the certificate itself is not logged.
+        warn!(
+            %certificate.height,
+            %certificate.round,
+            signatures = certificate.polka_signatures.len(),
+            "Invalid polka certificate: {e}"
+        );
         return Ok(());
+    }
+
+    // HK (v0.19.14): the prevotes of a verified polka certificate are votes like any other.
+    // Each one whose validator has no prevote recorded for that round is rebuilt from the
+    // certificate (its height, round and value, the signer's address and signature), verified
+    // on its own, written to the log (WAL) and given to the vote keeper, as a prevote that
+    // arrives alone is (`journal_and_apply_vote`). Then the certificate is applied as a
+    // whole, as before. So the certificate's prevotes are in the log before any vote of this
+    // node that follows from them, and a node that reads its log back counts the same
+    // prevotes in the same order and takes again every step that this count gives.
+    // A step that only the certificate as a whole gives is taken in this run and is not
+    // rebuilt from the log: when the vote keeper holds another prevote of one of the
+    // certificate's signers for that round, that signer's prevote for the certificate's
+    // value is not counted, the count can stay below the quorum, and the step then comes
+    // from the certificate applied below, which is not written to the log.
+    // A validator whose prevote for that round is recorded adds nothing to the count (one
+    // prevote per validator per round), so its signature is neither verified on its own nor
+    // written again. A prevote whose own signature does not verify is neither written nor
+    // counted: the certificate check above counts the signatures that verify and passes over
+    // the others. The height is this node's (checked above), the height the log is open for.
+    // The certificate itself is not written to the log.
+    for signature in &certificate.polka_signatures {
+        let recorded = state
+            .driver
+            .votes()
+            .per_round(certificate.round)
+            .is_some_and(|votes| {
+                votes
+                    .get_vote(VoteType::Prevote, &signature.address)
+                    .is_some()
+            });
+
+        if recorded {
+            continue;
+        }
+
+        let vote = SignedVote::new(
+            state.ctx.new_prevote(
+                certificate.height,
+                certificate.round,
+                NilOrVal::Val(certificate.value_id.clone()),
+                signature.address.clone(),
+            ),
+            signature.signature.clone(),
+        );
+
+        if !verify_signed_vote(co, state, &vote).await? {
+            continue;
+        }
+
+        journal_and_apply_vote(co, state, metrics, vote).await?;
     }
 
     apply_driver_input(
@@ -75,15 +136,15 @@ where
 /// 5. Applying valid votes to the consensus state
 ///
 /// Note: The round certificate can be of type `2f+1` PrecommitAny or `f+1` SkipRound (*).
-/// For round certificates, in contrast to polka certificates, the votes are applied
-/// individually to the driver and once the threshold is reached it is sent to the state machine.
+/// For round certificates, the votes are applied individually to the driver and once the
+/// threshold is reached it is sent to the state machine; the certificate is not applied as a whole.
 /// Presence of equivocating votes is not a problem, as the driver will ignore them while
 /// the vote keeper will still be able to generate the threshold output using the existing
 /// stored and incoming votes from the certificate.
 ///
-/// (*) There is currently no validation of the correctness of the certificate in this function.
-/// A byzantine validator may send a certificate that does not have enough votes to reach the
-/// thresholds for `PrecommitAny` or `SkipRound`.
+/// (*) The certificate is verified in this function (`verify_round_certificate`) before any of
+/// its votes is processed. A certificate that does not have enough valid votes to reach the
+/// threshold for `PrecommitAny` or `SkipRound` is dropped, and none of its votes is applied.
 ///
 /// # Returns
 /// * `Result<(), Error<Ctx>>` - Ok(()) if processing completed successfully,
@@ -150,14 +211,23 @@ where
     .await?;
 
     if let Err(e) = validity {
-        warn!(?certificate, "Invalid round certificate: {e}");
+        // HK (v0.19.14): as for a polka certificate: the height, the round and the number
+        // of signatures; the certificate itself is not logged.
+        warn!(
+            %certificate.height,
+            %certificate.round,
+            signatures = certificate.round_signatures.len(),
+            "Invalid round certificate: {e}"
+        );
         return Ok(());
     }
 
-    // For round certificates, we process votes one by one, unlike polka and commit certificates,
-    // which we process as a whole. The reason for this difference lies in how driver handles equivocated votes.
+    // For round certificates, we process only the votes, one by one. Polka and commit certificates
+    // we process as a whole. HK (v0.19.14): a polka certificate's prevotes are processed one by one
+    // first (`on_polka_certificate`), then the certificate as a whole.
+    // The reason for this difference lies in how driver handles equivocated votes.
     //
-    // If we were to process polka or commit certificates vote by vote, any equivocated vote (i.e. a vote
+    // If we were to process polka or commit certificates only vote by vote, any equivocated vote (i.e. a vote
     // that conflicts with an already received vote from the same validator) would be discarded. This would
     // cause us to ignore equivocated votes that are part of the certificate and which are important for
     // correct operation of the protocol. To avoid this, we process polka and commit certificates as a whole.
@@ -202,7 +272,10 @@ where
             continue;
         }
 
-        apply_driver_input(co, state, metrics, DriverInput::Vote(vote)).await?;
+        // HK (v0.19.14): a vote that passed is written to the log (WAL) and applied as a
+        // vote that arrives alone is (`journal_and_apply_vote`): once, and not again when
+        // the vote keeper holds it already.
+        journal_and_apply_vote(co, state, metrics, vote).await?;
     }
 
     perform!(

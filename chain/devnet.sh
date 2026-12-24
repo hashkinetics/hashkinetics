@@ -65,6 +65,9 @@ fi
 ENV_EXTRA=()
 if [[ "$ROTATE" -gt 0 ]]; then
     ENV_EXTRA+=("HK_ROTATE_EVERY=$ROTATE")
+    # v0.19.14: a node of a devnet that pins its proof system (--prover-url) starts with the
+    # rotation demo's trigger only when this override stands beside it.
+    ENV_EXTRA+=("HK_ALLOW_DEVNET_SWITCHES=1")
     echo "SCMS demo: each validator rotates its operational key every $ROTATE blocks."
 fi
 if [[ -n "$PROVER" ]]; then

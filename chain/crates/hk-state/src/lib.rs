@@ -106,8 +106,8 @@ pub enum Event {
     /// A commitment entered the pool, locking `value` (wallets scan these to track the tree).
     PoolMinted { commitment: H256, value: Amount },
     /// A hidden note was spent: nullifier burned, TWO output commitments admitted
-    /// (pay + change), `fee` unshielded to `credit` (if any). Note what is ABSENT:
-    /// who, how much, which note.
+    /// (pay + change), `fee` unshielded to `credit` (if any). Apart from that public `fee`/`credit` leg it
+    /// names no amount and no recipient; the account that submitted it is public on the transaction.
     PoolSpent {
         nullifier: H256,
         out_commitment: H256,

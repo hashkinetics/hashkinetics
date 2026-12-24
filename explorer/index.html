@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1"/>
-<title>HashKinetics Explorer — the scanner that can't dox you</title>
+<title>HashKinetics Explorer — testnet-1</title>
 <style>
   /* ── Liquid Glass, dark quantum. Perf doctrine: pre-blurred gradient orbs (no live
      blur filters on animated elements), backdrop-filter ≤ 10px, transform-only motion. ── */
@@ -110,7 +110,7 @@
       <span class="dot" id="conndot"></span>
     </div>
   </header>
-  <p class="tagline">The scanner that can't dox you — <b>no amounts, no parties, by construction.</b> Everything below is the transparent skeleton consensus already made public — live from HashKinetics testnet-1 on real hash-signed BFT — protocol fees bound into the genesis from block 1.</p>
+  <p class="tagline"><b>Shielded payments put no amount, recipient or memo on the chain in the clear; the account that submits one is public.</b> The chain's STARK proofs are not zero-knowledge (SP1's documentation), so a proof can reveal some information about the transaction it proves. Value entering or leaving the pool and every transparent transaction (account creation, transfers, mandates, channels, asset operations) are public. Everything below is the transparent skeleton consensus already made public — live from HashKinetics testnet-1 on real hash-signed BFT — protocol fees bound into the genesis from block 1.</p>
 
   <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:18px">
     <input id="searchbox" placeholder="Search anything: block height · txid · account id · nullifier"/>
@@ -125,7 +125,7 @@
     <div class="stat"><div class="k">Signer fuse</div><div class="v" id="s-fuse">—</div><div class="sub" id="s-fusesub">this node&#39;s one-time keys left · epoch</div></div>
     <div class="stat"><div class="k">State commitment</div><div class="v mono" id="s-apphash">—</div><div class="sub">SHAKE-256 over all of Σ</div></div>
     <div class="stat"><div class="k">Shielded pool</div><div class="v" id="s-shielded">—</div><div class="sub" id="s-poolsub">value hidden inside</div></div>
-    <div class="stat"><div class="k">Nullifiers</div><div class="v" id="s-nulls">—</div><div class="sub">spends nobody can trace</div></div>
+    <div class="stat"><div class="k">Nullifiers</div><div class="v" id="s-nulls">—</div><div class="sub">one per spent note</div></div>
     <div class="stat"><div class="k">Validators</div><div class="v" id="s-vals">—</div><div class="sub" id="s-power"></div></div>
     <div class="stat"><div class="k">Mempool</div><div class="v" id="s-mempool">—</div><div class="sub">pending admissions</div></div>
     <div class="stat"><div class="k">Genesis fingerprint</div><div class="v mono" id="s-genesis" title="Full SHA-256 of genesis.json — verify with: sha256sum genesis.json">—</div><div class="sub">identity, not topology — nodes refuse to peer across genesis</div></div>
@@ -158,7 +158,7 @@
       <div class="card">
         <h2><span class="spark">◆</span> Shielded pool</h2>
         <div class="kv" id="poolkv"></div>
-        <div class="privnote"><b>What you are NOT seeing:</b> who paid whom, how much, which note was spent. The pool publishes commitments, nullifiers and one running total — compliance visibility exists, but only as scoped, holder-initiated disclosure. No master key exists structurally.</div>
+        <div class="privnote"><b>What you are NOT seeing:</b> how much was paid inside the pool, or to whom. <b>What you do see:</b> the account that submitted each transaction, and the amount and credit account of any unshield. The pool publishes commitments, nullifiers and one running total — compliance visibility exists, but only as scoped, holder-initiated disclosure. No master key exists structurally.</div>
       </div>
       <div class="card">
         <h2><span class="spark">⬢</span> Validators</h2>
@@ -419,7 +419,7 @@ async function openAccount(id){
   $('d-title').textContent='Account';
   $('d-kv').innerHTML=
     kv('id',`<span class="mono">${id}</span>`)+
-    kv('balance',`${usd(bal.amount||0)} <span class="muted">(${bal.amount||0} µ · transparent — shielded holdings are invisible by design)</span>`)+
+    kv('balance',`${usd(bal.amount||0)} <span class="muted">(${bal.amount||0} µ · transparent — shielded holdings are not on the chain in the clear)</span>`)+
     kv('ratchet index (nonce)',a.nonce)+
     kv('transactions indexed',(hist&&hist.total)||0);
   $('d-txs').innerHTML = (hist&&hist.txs&&hist.txs.length)
@@ -442,7 +442,7 @@ async function doSearch(){
       const nf=await rpc('hk_nullifierSpent',{nullifier:q});
       if(nf&&nf.spent===true){
         $('d-title').textContent='Nullifier';
-        $('d-kv').innerHTML=kv('nullifier',`<span class="mono">${q}</span>`)+kv('status','<span class="badge b-ok">SPENT</span> <span class="muted">a hidden note was consumed — which one is unknowable by design</span>');
+        $('d-kv').innerHTML=kv('nullifier',`<span class="mono">${q}</span>`)+kv('status','<span class="badge b-ok">SPENT</span> <span class="muted">a hidden note was consumed</span>');
         $('d-txs').innerHTML=''; $('detail').classList.add('open'); return;
       }
       err.textContent='no transaction, account, or spent nullifier matches that hash'; err.style.display='inline';

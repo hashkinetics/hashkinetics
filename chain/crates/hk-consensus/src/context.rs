@@ -21,6 +21,12 @@ pub const DOM_SIGN_VOTE: &str = "hk/v1/consensus-vote";
 pub const DOM_SIGN_PROPOSAL: &str = "hk/v1/consensus-proposal";
 pub const DOM_SIGN_PART: &str = "hk/v1/consensus-proposal-part";
 
+// v0.19.14: the domain tags of the validator set's two digests (`HkValidatorSet::set_hash`,
+// `HkValidatorSet::seats_hash`), frozen like the tags above. A node reports the two digests;
+// no vote, proposal, block or state commitment carries them.
+pub const DOM_VALIDATOR_SET: &str = "hk/v1/validator-set";
+pub const DOM_VALIDATOR_SEATS: &str = "hk/v1/validator-seats";
+
 // ---------------------------------------------------------------------------
 // Address
 // ---------------------------------------------------------------------------
@@ -558,6 +564,51 @@ impl HkValidatorSet {
         self.validators.get(index)
     }
 
+    /// v0.19.14: the digest of the whole set, 32 bytes. Nodes that hold the same validator
+    /// set compute the same value. It covers the number of seats and, for every seat in the
+    /// order the set holds them (voting power descending, then address ascending: the order
+    /// the proposer is picked from), the address, the root key, the operational key, the
+    /// rotation epoch and the voting power. It changes with every set change and every key
+    /// rotation.
+    ///
+    /// The bytes: `shake256_32(DOM_VALIDATOR_SET, parts)`, which hashes the tag, one zero
+    /// byte and then each part behind its length (u64 LE). The parts are the seat count
+    /// (u64 LE) and then, per seat: address (20 bytes), root key, operational key, epoch
+    /// (u64 LE), voting power (u64 LE).
+    pub fn set_hash(&self) -> [u8; 32] {
+        self.digest(DOM_VALIDATOR_SET, true)
+    }
+
+    /// v0.19.14: the digest of the seats and their powers, 32 bytes: as `set_hash`, under
+    /// `DOM_VALIDATOR_SEATS`, without each seat's operational key and epoch. It changes when
+    /// a seat is admitted or removed or a voting power changes, and stays the same through
+    /// key rotations.
+    pub fn seats_hash(&self) -> [u8; 32] {
+        self.digest(DOM_VALIDATOR_SEATS, false)
+    }
+
+    /// The one walk behind both digests; `with_keys` adds each seat's operational key and
+    /// epoch. The tag fixes the number of parts per seat and every part carries its length,
+    /// so two different sets never give the hash the same bytes.
+    fn digest(&self, domain: &str, with_keys: bool) -> [u8; 32] {
+        let count = (self.validators.len() as u64).to_le_bytes();
+        // every seat's two numbers as bytes, kept alive beside the fields the parts borrow
+        let numbers: Vec<([u8; 8], [u8; 8])> =
+            self.validators.iter().map(|v| (v.epoch.to_le_bytes(), v.voting_power.to_le_bytes())).collect();
+        let mut parts: Vec<&[u8]> = Vec::with_capacity(1 + 5 * self.validators.len());
+        parts.push(&count);
+        for (v, (epoch, power)) in self.validators.iter().zip(&numbers) {
+            parts.push(v.address.as_bytes());
+            parts.push(&v.root_pk);
+            if with_keys {
+                parts.push(&v.public_key.0);
+                parts.push(epoch);
+            }
+            parts.push(power);
+        }
+        shake256_32(domain, &parts)
+    }
+
     /// Return a new set with `address`'s operational (consensus) public key replaced by
     /// `new_op_pk`, preserving the validator's address and voting power. The address is the
     /// stable identity and is NOT recomputed, so a rotation never changes who's who or the
@@ -909,5 +960,129 @@ mod tests {
         // v2 is untouched, and total power / membership are preserved.
         assert_eq!(rotated.get_by_address(&v2.address).unwrap().public_key, v2.public_key);
         assert_eq!(rotated.total_voting_power(), 2);
+    }
+}
+
+/// v0.19.14: the validator set's two digests (`HkValidatorSet::set_hash`, `seats_hash`).
+///
+/// Run: `cargo test --offline -p hk-consensus v0_19_14_set_hash -- --nocapture`
+#[cfg(test)]
+mod v0_19_14_set_hash_tests {
+    use super::*;
+
+    /// A seat with made-up keys (no LMS key generation): a 48-byte root and a 60-byte
+    /// operational key, both of the byte `tag`.
+    fn seat(tag: u8, power: u64) -> HkValidator {
+        HkValidator::new(vec![tag; 48], HkPub(vec![tag; 60]), power)
+    }
+
+    /// `set` with `change` made to its last seat and nothing else; the order is kept.
+    fn with_last_seat(set: &HkValidatorSet, change: impl Fn(&mut HkValidator)) -> HkValidatorSet {
+        let mut seats: Vec<HkValidator> = set.iter().cloned().collect();
+        change(seats.last_mut().expect("a set has a seat"));
+        HkValidatorSet { validators: Arc::new(seats) }
+    }
+
+    /// Every field a digest covers moves it. A power, an address or a root moves both
+    /// digests; an operational key or an epoch moves `set_hash` and leaves `seats_hash`; a
+    /// seat fewer moves both; bytes that pass from a seat's root to the key behind it move
+    /// `set_hash`.
+    /// Caught mutant: leave any one part out of `digest`, hash a seat's root and key as one
+    /// part, or add the key and the epoch whatever `with_keys` says.
+    #[test]
+    fn the_digests_follow_every_field_they_cover() {
+        let (a, b, c) = (seat(1, 4), seat(2, 4), seat(3, 1));
+        let set = HkValidatorSet::new(vec![a.clone(), b.clone(), c.clone()]);
+        let (full, seats) = (set.set_hash(), set.seats_hash());
+        assert_ne!(full, seats, "two digests under two tags");
+        assert_eq!((set.set_hash(), set.seats_hash()), (full, seats), "the same set, the same digests");
+
+        // a power, an address, a root: both digests move
+        for changed in [
+            with_last_seat(&set, |v| v.voting_power = 2),
+            with_last_seat(&set, |v| v.address = HkAddress::new([0xEE; 20])),
+            with_last_seat(&set, |v| v.root_pk = vec![0xEE; 48]),
+        ] {
+            assert_ne!(changed.set_hash(), full);
+            assert_ne!(changed.seats_hash(), seats);
+        }
+        // an operational key, an epoch: `set_hash` moves, `seats_hash` stays
+        for changed in [
+            with_last_seat(&set, |v| v.public_key = HkPub(vec![0xEE; 60])),
+            with_last_seat(&set, |v| v.epoch = 1),
+            set.rotate_operational_key(&c.address, HkPub(vec![0xEE; 60])),
+        ] {
+            assert_ne!(changed.set_hash(), full);
+            assert_eq!(changed.seats_hash(), seats);
+        }
+        // a seat fewer: both move
+        let fewer = HkValidatorSet::new(vec![a.clone(), b.clone()]);
+        assert_ne!(fewer.set_hash(), full);
+        assert_ne!(fewer.seats_hash(), seats);
+        // the same bytes in a row, split differently between a seat's root and its key
+        let shifted = with_last_seat(&set, |v| {
+            v.root_pk = vec![3u8; 47];
+            v.public_key = HkPub(vec![3u8; 61]);
+        });
+        assert_ne!(shifted.set_hash(), full);
+    }
+
+    /// A set keeps its seats in one order, so the order it was built from does not show in
+    /// the digests. The digests are taken over the order the set holds: the same seats held
+    /// in another order are another set, as the proposer is picked by position.
+    /// Caught mutant: sort the seats inside `digest`.
+    #[test]
+    fn the_digests_are_taken_over_the_order_the_set_holds() {
+        let (a, b, c) = (seat(1, 4), seat(2, 4), seat(3, 1));
+        let set = HkValidatorSet::new(vec![a.clone(), b.clone(), c.clone()]);
+        let (full, seats) = (set.set_hash(), set.seats_hash());
+        for input in [vec![c.clone(), a.clone(), b.clone()], vec![b.clone(), c.clone(), a.clone()]] {
+            let again = HkValidatorSet::new(input);
+            assert_eq!((again.set_hash(), again.seats_hash()), (full, seats));
+        }
+        let mut held: Vec<HkValidator> = set.iter().cloned().collect();
+        held.swap(0, 1);
+        let reordered = HkValidatorSet { validators: Arc::new(held) };
+        assert_ne!(reordered.set_hash(), full);
+        assert_ne!(reordered.seats_hash(), seats);
+    }
+
+    /// Both digests are the bytes the RPC reference gives: the tag, then the number of seats
+    /// and every seat's fields in the set's order, each part behind its length.
+    /// Caught mutant: change a tag, leave the seat count out, or change the order of a seat's
+    /// parts; change how the hash takes its tag or its parts and the two fixed values no
+    /// longer match.
+    #[test]
+    fn the_digests_are_the_documented_bytes() {
+        let a = seat(1, 4);
+        let b = HkValidator { epoch: 7, ..seat(2, 1) };
+        let two = HkValidatorSet::new(vec![b.clone(), a.clone()]);
+        assert_eq!(two.get_by_index(0), Some(&a), "the higher power is held first");
+        let count = 2u64.to_le_bytes();
+        let (epoch_a, power_a) = (0u64.to_le_bytes(), 4u64.to_le_bytes());
+        let (epoch_b, power_b) = (7u64.to_le_bytes(), 1u64.to_le_bytes());
+        let full: [&[u8]; 11] = [
+            &count,
+            a.address.as_bytes(),
+            &a.root_pk,
+            &a.public_key.0,
+            &epoch_a,
+            &power_a,
+            b.address.as_bytes(),
+            &b.root_pk,
+            &b.public_key.0,
+            &epoch_b,
+            &power_b,
+        ];
+        let seats: [&[u8]; 7] =
+            [&count, a.address.as_bytes(), &a.root_pk, &power_a, b.address.as_bytes(), &b.root_pk, &power_b];
+        assert_eq!(two.set_hash(), shake256_32("hk/v1/validator-set", &full));
+        assert_eq!(two.seats_hash(), shake256_32("hk/v1/validator-seats", &seats));
+        // v0.19.14: the two digests of this fixture as fixed values, in the lowercase hex the
+        // RPC answers. They hold the hash function, the tags and the encoding in place: a
+        // change to any of them moves a value that nodes holding the same set answer alike.
+        let hex = |d: [u8; 32]| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        assert_eq!(hex(two.set_hash()), "11d302839ef060558ab43b8bd09be6de4bcdb64879dec3902caf0a723a3753cc");
+        assert_eq!(hex(two.seats_hash()), "74716423d1f0936e63b590a8b991e76e61c9d560056b13bacc3da685e39a9897");
     }
 }

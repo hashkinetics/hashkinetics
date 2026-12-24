@@ -144,21 +144,40 @@ where
         "Received vote",
     );
 
-    // Only process this vote if we have not yet seen it.
-    if !state.driver.votes().has_vote(&signed_vote) {
-        perform!(
-            co,
-            Effect::WalAppend(
-                signed_vote.height(),
-                WalEntry::ConsensusMsg(SignedConsensusMsg::Vote(signed_vote.clone())),
-                Default::default()
-            )
-        );
+    journal_and_apply_vote(co, state, metrics, signed_vote).await
+}
 
-        apply_driver_input(co, state, metrics, DriverInput::Vote(signed_vote)).await?;
+/// HK (v0.19.14): the one way a verified vote of the current height reaches the driver,
+/// whether it arrived alone or inside a certificate (`handle/liveness.rs`). A vote the vote
+/// keeper does not hold yet is handed to the log (WAL) as a vote entry and then applied. A
+/// vote it holds already is neither written nor applied again. So every vote the vote keeper
+/// is given was handed to the log first, in the same order, and a node that reads its log
+/// back gives its vote keeper the same votes in the same order.
+/// The caller has verified the vote (`verify_signed_vote`).
+pub async fn journal_and_apply_vote<Ctx>(
+    co: &Co<Ctx>,
+    state: &mut State<Ctx>,
+    metrics: &Metrics,
+    signed_vote: SignedVote<Ctx>,
+) -> Result<(), Error<Ctx>>
+where
+    Ctx: Context,
+{
+    // Only process this vote if we have not yet seen it.
+    if state.driver.votes().has_vote(&signed_vote) {
+        return Ok(());
     }
 
-    Ok(())
+    perform!(
+        co,
+        Effect::WalAppend(
+            signed_vote.height(),
+            WalEntry::ConsensusMsg(SignedConsensusMsg::Vote(signed_vote.clone())),
+            Default::default()
+        )
+    );
+
+    apply_driver_input(co, state, metrics, DriverInput::Vote(signed_vote)).await
 }
 
 /// v0.19.10 (HK): buffer a vote for a later height (or for the current height before the
