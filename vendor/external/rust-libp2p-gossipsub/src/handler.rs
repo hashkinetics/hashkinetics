@@ -61,6 +61,10 @@ pub enum HandlerEvent {
     PeerKind(PeerKind),
     /// A message to be published was dropped because it could not be sent in time.
     MessageDropped(RpcOut),
+    /// HK: the handler of this connection has stopped for the life of the connection, because
+    /// the highest number of inbound or outbound substream attempts was reached. Reported once
+    /// per connection.
+    SubstreamAttemptsExhausted,
 }
 
 /// A message sent from the behaviour to the handler.
@@ -136,6 +140,10 @@ pub enum DisabledHandler {
     /// The maximum number of inbound or outbound substream attempts have happened and thereby the
     /// handler has been disabled.
     MaxSubstreamAttempts,
+    /// HK: as `MaxSubstreamAttempts`, before the behaviour has been told. The next poll reports
+    /// [`HandlerEvent::SubstreamAttemptsExhausted`] once and leaves the handler in
+    /// `MaxSubstreamAttempts`.
+    MaxSubstreamAttemptsToReport,
 }
 
 /// State of the inbound substream, opened either by us or by the remote.
@@ -273,6 +281,10 @@ impl EnabledHandler {
                             }
                             _ => {} // All other messages are not time-bound.
                         }
+                        // HK: the entry is handed to the stream. This is what counts as taken
+                        // by the peer; an entry dropped past its timeout, above or in
+                        // `poll_stale` below, does not.
+                        self.send_queue.hk_handed_to_stream();
                         self.outbound_substream = Some(OutboundSubstreamState::PendingSend(
                             substream,
                             message.into_protobuf(),
@@ -475,6 +487,14 @@ impl ConnectionHandler for Handler {
                 Poll::Pending
             }
             Handler::Disabled(DisabledHandler::MaxSubstreamAttempts) => Poll::Pending,
+            // HK: the behaviour is told once that this handler has stopped. From then on the
+            // handler is in `MaxSubstreamAttempts` and does what that state does.
+            Handler::Disabled(DisabledHandler::MaxSubstreamAttemptsToReport) => {
+                *self = Handler::Disabled(DisabledHandler::MaxSubstreamAttempts);
+                Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(
+                    HandlerEvent::SubstreamAttemptsExhausted,
+                ))
+            }
         }
     }
 
@@ -497,7 +517,8 @@ impl ConnectionHandler for Handler {
                                 "The maximum number of inbound substreams attempts has been exceeded"
                             );
                         }
-                        *self = Handler::Disabled(DisabledHandler::MaxSubstreamAttempts);
+                        // HK: the next poll tells the behaviour, once.
+                        *self = Handler::Disabled(DisabledHandler::MaxSubstreamAttemptsToReport);
                         return;
                     }
                 }
@@ -517,7 +538,8 @@ impl ConnectionHandler for Handler {
                                 "The maximum number of outbound substream attempts has been exceeded"
                             );
                         }
-                        *self = Handler::Disabled(DisabledHandler::MaxSubstreamAttempts);
+                        // HK: the next poll tells the behaviour, once.
+                        *self = Handler::Disabled(DisabledHandler::MaxSubstreamAttemptsToReport);
                         return;
                     }
                 }
@@ -566,5 +588,73 @@ impl ConnectionHandler for Handler {
             }
             Handler::Disabled(_) => {}
         }
+    }
+}
+
+// HK: a test of what a handler reports when it stops.
+#[cfg(test)]
+mod hk_tests {
+    use futures::FutureExt;
+
+    use super::*;
+    use crate::rpc::Sender;
+
+    /// One poll of the handler: its event, or `None` while it has none.
+    fn poll_once(
+        handler: &mut Handler,
+    ) -> Option<ConnectionHandlerEvent<ProtocolConfig, (), HandlerEvent>> {
+        std::future::poll_fn(|cx| handler.poll(cx)).now_or_never()
+    }
+
+    fn is_the_report(event: &ConnectionHandlerEvent<ProtocolConfig, (), HandlerEvent>) -> bool {
+        matches!(
+            event,
+            ConnectionHandlerEvent::NotifyBehaviour(HandlerEvent::SubstreamAttemptsExhausted)
+        )
+    }
+
+    /// An outbound substream attempt of the handler that ends without a substream.
+    fn attempt_without_a_substream(handler: &mut Handler) {
+        handler.on_connection_event(ConnectionEvent::DialUpgradeError(DialUpgradeError {
+            info: (),
+            error: StreamUpgradeError::Timeout,
+        }));
+    }
+
+    /// A handler that reaches the highest number of substream attempts tells the behaviour so
+    /// once, and from then on it is in `MaxSubstreamAttempts`: it reports
+    /// nothing and does not keep its connection alive. Below that number it does not report.
+    #[test]
+    fn hk_a_handler_that_stops_tells_the_behaviour_once() {
+        let sender = Sender::new(8);
+        let mut handler = Handler::new(ProtocolConfig::default(), sender.new_receiver());
+
+        for attempt in 1..=MAX_SUBSTREAM_ATTEMPTS {
+            // Whatever the running handler has to say, it is not the report.
+            for _ in 0..8 {
+                match poll_once(&mut handler) {
+                    Some(event) => assert!(!is_the_report(&event)),
+                    None => break,
+                }
+            }
+            assert!(matches!(handler, Handler::Enabled(_)));
+            attempt_without_a_substream(&mut handler);
+            if attempt < MAX_SUBSTREAM_ATTEMPTS {
+                assert!(matches!(handler, Handler::Enabled(_)));
+            }
+        }
+
+        assert!(matches!(handler, Handler::Disabled(_)));
+        let reported = poll_once(&mut handler).expect("a handler that has stopped says so");
+        assert!(is_the_report(&reported));
+
+        for _ in 0..3 {
+            assert!(poll_once(&mut handler).is_none());
+        }
+        assert!(matches!(
+            handler,
+            Handler::Disabled(DisabledHandler::MaxSubstreamAttempts)
+        ));
+        assert!(!handler.connection_keep_alive());
     }
 }

@@ -34,6 +34,9 @@ The founder seats are the four genesis seats (`genesis: true` in `hk_getValidato
 TIP=$(curl -s -X POST http://127.0.0.1:26000 -d '{"method":"hk_chainInfo","params":{}}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["result"]["height"])')
 hk-node set-change propose ~/hk-node --admit candidate-validator.json --power 1 --not-before $((TIP+50)) --not-after $((TIP+5000))
 #   → ~/hk-node/set-change.json  (chain id read from ~/hk-node/genesis.json)
+#   The tools (propose, approve, assemble) and the RPC door (hk_submitSetChange) take a window
+#   of at most 20,000 blocks (--not-after minus --not-before). Approvers who need longer get a
+#   later start of the window (a later --not-before), not a wider one.
 
 # 2 · approve — ON EACH APPROVING SEAT'S HOST (needs its priv_validator_key.json; the key never moves)
 hk-node set-change approve ~/hk-node set-change.json        # → approval-<root8>.json (an SLH-DSA signature, ~16 KB)

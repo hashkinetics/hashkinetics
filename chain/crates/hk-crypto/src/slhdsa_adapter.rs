@@ -6,8 +6,11 @@
 //! root is the anchor; operational keys rotate under it. See docs/MAINNET-KEY-MANAGEMENT.md.
 //!
 //! Keygen is deterministic from a 32-byte master seed (SHAKE-256 expands to the three
-//! FIPS-205 seeds); signatures are deterministic (non-hedged) so a rotation certificate is
-//! reproducible. SLH-DSA-SHAKE-192s: 48-byte public key, 16,224-byte signature, cat-3.
+//! FIPS-205 seeds). Two ways to sign stand side by side: `RootSecret::sign` is deterministic
+//! (non-hedged), so equal messages give equal signatures and a signed text is reproducible;
+//! `RootSecret::sign_hedged` draws fresh randomness for every signature, so equal messages give
+//! different signatures and each one names a single act of signing. `root_verify` accepts both
+//! alike. SLH-DSA-SHAKE-192s: 48-byte public key, 16,224-byte signature, cat-3.
 
 use fips205::slh_dsa_shake_192s::{self as slh, PublicKey, KG};
 use fips205::traits::{KeyGen, SerDes, Signer, Verifier};
@@ -52,6 +55,18 @@ impl RootSecret {
     /// rotation certificates; it never advances state, so this is safe to repeat.
     pub fn sign(&self, msg: &[u8]) -> Vec<u8> {
         self.sk.try_sign(msg, &[], false).expect("slh-dsa-192s sign").to_vec()
+    }
+
+    /// Sign `msg` HEDGED (empty FIPS-205 context): the randomizer of the signature is drawn
+    /// from the operating system's random source at every call, so two signatures of one
+    /// message under one key are two different byte strings, each of `ROOT_SIG_LEN` bytes, and
+    /// each verifies with [`root_verify`] exactly as a deterministic one does. For a signer
+    /// whose signature has to name one act of signing and no other: nobody, the key's owner
+    /// included, makes the same bytes a second time. `Err` only when the random source answers
+    /// an error; nothing is signed then. The root never advances state, so a call can be
+    /// repeated.
+    pub fn sign_hedged(&self, msg: &[u8]) -> Result<Vec<u8>, &'static str> {
+        self.sk.try_sign(msg, &[], true).map(|sig| sig.to_vec())
     }
 }
 
@@ -118,6 +133,36 @@ mod tests {
             let other = RootSecret::from_seed(&[2u8; 32]);
             let good = root.sign(msg);
             assert!(!root_verify(&other.public_bytes(), msg, &good));
+        });
+    }
+
+    /// Two hedged signatures of one message under one key are different byte strings of the
+    /// full length, and both verify under the key and for that message only. The deterministic
+    /// signature of the same message is equal to itself at every call, is neither of the two
+    /// hedged ones, and verifies the same way.
+    /// Caught mutant: sign the hedged one without fresh randomness and the two are equal.
+    #[test]
+    fn two_hedged_signatures_of_one_message_differ_and_both_verify() {
+        on_big_stack(|| {
+            let root = RootSecret::from_seed(&[5u8; 32]);
+            let pk = root.public_bytes();
+            let msg = b"hk rotation certificate body";
+
+            let first = root.sign_hedged(msg).expect("the random source answers");
+            let second = root.sign_hedged(msg).expect("the random source answers");
+            assert_eq!(first.len(), ROOT_SIG_LEN);
+            assert_eq!(second.len(), ROOT_SIG_LEN);
+            assert_ne!(first, second, "two hedged signatures of one message");
+            assert!(root_verify(&pk, msg, &first));
+            assert!(root_verify(&pk, msg, &second));
+            assert!(!root_verify(&pk, b"another message", &first));
+            assert!(!root_verify(&RootSecret::from_seed(&[6u8; 32]).public_bytes(), msg, &first));
+
+            let fixed = root.sign(msg);
+            assert_eq!(fixed, root.sign(msg), "the deterministic signature is equal to itself");
+            assert_ne!(fixed, first);
+            assert_ne!(fixed, second);
+            assert!(root_verify(&pk, msg, &fixed));
         });
     }
 }

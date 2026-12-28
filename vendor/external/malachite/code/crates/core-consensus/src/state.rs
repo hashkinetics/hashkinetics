@@ -39,6 +39,31 @@ where
     /// Last precommit broadcasted by this node
     pub last_signed_precommit: Option<SignedVote<Ctx>>,
 
+    /// HK: the prevote of the current height and round that this node's signer gave no
+    /// signature for, as it was handed to the signer; `None` when this node owes no prevote.
+    /// At most one. Its signature is asked for again at every rebroadcast timeout
+    /// (`handle/rebroadcast_timeout.rs`), and the vote stays here until it was signed AND
+    /// published, so a step that ends early between the two leaves it to the next timeout.
+    /// In memory only, and of one round: emptied where `last_signed_prevote` is emptied (a new
+    /// round, a height that starts), and when the precommit of its round is signed while it
+    /// has no signature (`release_unsigned_prevote_behind`). Nothing is written to the WAL
+    /// for it: a process that starts again derives the vote from the inputs its WAL holds.
+    pub unsigned_prevote: Option<Ctx::Vote>,
+
+    /// HK: the precommit of the current height and round that this node's signer gave no
+    /// signature for. The rules are those of `unsigned_prevote`.
+    pub unsigned_precommit: Option<Ctx::Vote>,
+
+    /// HK: the (round, value id) pairs of this node's own signed proposals, at the current
+    /// height, whose value needs no hand-over to the host any more: a proposal signed in this
+    /// run (recorded where it is signed), and an own proposal that reached this run as an
+    /// input and whose value `on_proposal` handed to the host (`Effect::VerifiedProposal`).
+    /// `on_proposal` hands the value of an own proposal over only for a pair that is not in
+    /// this set, so the host is called once per own proposal. In memory and per height:
+    /// emptied with the other per-height fields in `reset_and_start_height`. Every pair comes
+    /// from a proposal signed under this node's key, for a round the schedule gives it.
+    pub own_values_handed: std::collections::BTreeSet<(Round, ValueId<Ctx>)>,
+
     /// HK-R5.2: identity of the last commit certificate that PASSED full signature
     /// verification. During catch-up the sync path verifies a certificate and the
     /// decide path then re-verified the SAME certificate — double hash-based
@@ -147,6 +172,9 @@ where
             full_proposal_keeper: Default::default(),
             last_signed_prevote: None,
             last_signed_precommit: None,
+            unsigned_prevote: None,
+            unsigned_precommit: None,
+            own_values_handed: std::collections::BTreeSet::new(),
             last_verified_certificate: None,
             peer_height_claims: Vec::new(),
             claim_failures_in_warn_window: Vec::new(),
@@ -344,6 +372,96 @@ where
         }
     }
 
+    /// HK: keep a vote that this node's signer gave no signature for, in the field of its
+    /// type (`unsigned_prevote`, `unsigned_precommit`). One vote per type: a vote kept before
+    /// makes room.
+    pub fn keep_unsigned_vote(&mut self, vote: Ctx::Vote) {
+        match vote.vote_type() {
+            VoteType::Prevote => self.unsigned_prevote = Some(vote),
+            VoteType::Precommit => self.unsigned_precommit = Some(vote),
+        }
+    }
+
+    /// HK: is exactly this vote kept as a vote without a signature?
+    pub fn keeps_unsigned_vote(&self, vote: &Ctx::Vote) -> bool {
+        let kept = match vote.vote_type() {
+            VoteType::Prevote => &self.unsigned_prevote,
+            VoteType::Precommit => &self.unsigned_precommit,
+        };
+        kept.as_ref() == Some(vote)
+    }
+
+    /// HK: is a vote without a signature kept, of either type?
+    pub fn has_unsigned_vote(&self) -> bool {
+        self.unsigned_prevote.is_some() || self.unsigned_precommit.is_some()
+    }
+
+    /// HK: this vote is not owed any more (it was signed and published, or its round or
+    /// height is over). The field of its type is emptied when it holds exactly this vote;
+    /// another vote kept there meanwhile stays.
+    pub fn release_unsigned_vote(&mut self, vote: &Ctx::Vote) {
+        if self.keeps_unsigned_vote(vote) {
+            match vote.vote_type() {
+                VoteType::Prevote => self.unsigned_prevote = None,
+                VoteType::Precommit => self.unsigned_precommit = None,
+            }
+        }
+    }
+
+    /// HK: `signed` is a vote of this node that its signer has signed just now. Answers
+    /// whether a kept prevote was let go for it.
+    ///
+    /// A signer gives the votes of a round in their order, the prevote before the precommit:
+    /// once it has signed the precommit of a round, it gives no signature for a prevote of
+    /// that round that it has not signed before. So when `signed` is a precommit and a
+    /// prevote of its height and round is still kept without a signature, that prevote is
+    /// not owed any more: it is let go here, and no rebroadcast timeout asks for it again.
+    /// The round has this node's precommit.
+    ///
+    /// The kept prevote stays when the vote keeper already holds this very vote: it has
+    /// been signed (it is being applied and published, or it was read back), and a signer
+    /// gives the signature of a vote it has signed again. For a `signed` that is no
+    /// precommit nothing changes.
+    pub fn release_unsigned_prevote_behind(&mut self, signed: &Ctx::Vote) -> bool {
+        if signed.vote_type() != VoteType::Precommit {
+            return false;
+        }
+
+        let Some(kept) = self.unsigned_prevote.as_ref() else {
+            return false;
+        };
+
+        if kept.height() != signed.height() || kept.round() != signed.round() {
+            return false;
+        }
+
+        let signed_before = self
+            .driver
+            .votes()
+            .per_round(kept.round())
+            .is_some_and(|per_round| {
+                per_round
+                    .received_votes()
+                    .iter()
+                    .any(|vote| &vote.message == kept)
+            });
+
+        if signed_before {
+            return false;
+        }
+
+        self.unsigned_prevote = None;
+
+        true
+    }
+
+    /// HK: no vote without a signature is kept from here on. Called with every change of
+    /// round and of height, where the last signed votes are forgotten too.
+    pub fn clear_unsigned_votes(&mut self) {
+        self.unsigned_prevote = None;
+        self.unsigned_precommit = None;
+    }
+
     pub fn restore_precommits(
         &mut self,
         height: Ctx::Height,
@@ -443,6 +561,11 @@ where
         self.full_proposal_keeper.clear();
         self.last_signed_prevote = None;
         self.last_signed_precommit = None;
+        // HK: a vote without a signature belongs to one round of one height.
+        self.clear_unsigned_votes();
+        // HK: per height, as the proposals and values above are: a height that starts, or
+        // starts again, holds no record of a handed-over value.
+        self.own_values_handed.clear();
 
         // HK-R8 (v0.19.10, VZ-2): a claim at or below the height we are starting
         // is provably stale, and a claimant that left the set no longer counts —

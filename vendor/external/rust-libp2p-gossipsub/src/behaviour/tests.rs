@@ -7405,3 +7405,1104 @@ fn hk_log_line_is_written_once_per_interval() {
     assert_eq!(limit.admit_at(start + LOG_LIMIT_INTERVAL), None);
     assert_eq!(limit.admit_at(start + 2 * LOG_LIMIT_INTERVAL), Some(1));
 }
+
+// ------------------------------------------------------------------------------------------
+// HK: tests of the admission gate and of the release of a message id.
+// ------------------------------------------------------------------------------------------
+
+/// What waits for one peer: the kind of each entry and its topic where it has one.
+type HkWaiting = Vec<(&'static str, Option<TopicHash>)>;
+
+/// A node without peers that has joined `topics`, with the admission gate on or off.
+fn hk_gate_network(topics: &[&str], gate: bool) -> (Behaviour, Vec<TopicHash>) {
+    let (mut gs, _, _, topic_hashes) = inject_nodes1()
+        .peer_no(0)
+        .topics(topics.iter().map(|topic| topic.to_string()).collect())
+        .create_network();
+    gs.hk_require_admission(gate);
+    (gs, topic_hashes)
+}
+
+/// Connects `peer` with one inbound connection, as the harness does for a new peer.
+fn hk_connect(gs: &mut Behaviour, peer: PeerId) -> Receiver {
+    let sender = Sender::new(gs.config.connection_handler_queue_len());
+    let receiver = sender.new_receiver();
+    let connection_id = ConnectionId::new_unchecked(0);
+    gs.connected_peers.insert(
+        peer,
+        PeerDetails {
+            kind: PeerKind::Gossipsubv1_1,
+            outbound: false,
+            connections: vec![connection_id],
+            topics: Default::default(),
+            sender,
+            dont_send: LinkedHashMap::new(),
+        },
+    );
+    let endpoint = ConnectedPoint::Listener {
+        local_addr: Multiaddr::empty(),
+        send_back_addr: Multiaddr::empty(),
+    };
+    gs.on_swarm_event(FromSwarm::ConnectionEstablished(ConnectionEstablished {
+        peer_id: peer,
+        connection_id,
+        endpoint: &endpoint,
+        failed_addresses: &[],
+        other_established: 0,
+    }));
+    receiver
+}
+
+/// A frame from `peer`, as its connection handler reports it.
+fn hk_frame(
+    gs: &mut Behaviour,
+    peer: &PeerId,
+    subscriptions: Vec<Subscription>,
+    messages: Vec<RawMessage>,
+    control_msgs: Vec<ControlAction>,
+) {
+    gs.on_connection_handler_event(
+        *peer,
+        ConnectionId::new_unchecked(0),
+        HandlerEvent::Message {
+            rpc: Rpc {
+                messages,
+                subscriptions,
+                control_msgs,
+            },
+            invalid_messages: Vec::new(),
+        },
+    );
+}
+
+fn hk_subscribe_to(topic: &TopicHash) -> Subscription {
+    Subscription {
+        action: SubscriptionAction::Subscribe,
+        topic_hash: topic.clone(),
+    }
+}
+
+fn hk_unsubscribe_from(topic: &TopicHash) -> Subscription {
+    Subscription {
+        action: SubscriptionAction::Unsubscribe,
+        topic_hash: topic.clone(),
+    }
+}
+
+/// Takes what waits for each peer, in the order of each of its two queues. A peer for which
+/// nothing waits has no entry.
+fn hk_waiting(
+    receivers: HashMap<PeerId, Receiver>,
+) -> (HashMap<PeerId, HkWaiting>, HashMap<PeerId, Receiver>) {
+    let mut waiting: HashMap<PeerId, HkWaiting> = HashMap::new();
+    let (_, receivers) = count_control_msgs(receivers, |peer, rpc| {
+        let (kind, topic, _) = rpc.summary();
+        waiting
+            .entry(*peer)
+            .or_default()
+            .push((kind, topic.cloned()));
+        true
+    });
+    (waiting, receivers)
+}
+
+/// The number of messages from `from` that wait for the application.
+fn hk_delivered(gs: &Behaviour, from: &PeerId) -> usize {
+    gs.events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                ToSwarm::GenerateEvent(Event::Message { propagation_source, .. })
+                    if propagation_source == from
+            )
+        })
+        .count()
+}
+
+/// The number of events of the given kind that wait for the application.
+fn hk_events(gs: &Behaviour, kind: fn(&Event) -> bool) -> usize {
+    gs.events
+        .iter()
+        .filter(|event| matches!(event, ToSwarm::GenerateEvent(event) if kind(event)))
+        .count()
+}
+
+/// With the gate off, which is how a behaviour is created, a peer that was never marked is
+/// served from its first frame, nothing is held back, and a mark changes nothing.
+#[test]
+fn hk_with_the_gate_off_a_peer_without_a_mark_is_served_from_its_first_frame() {
+    let (mut gs, topics) = hk_gate_network(&["test"], false);
+    assert!(!gs.hk_admission_required());
+
+    let peer = PeerId::random();
+    let receiver = hk_connect(&mut gs, peer);
+    let mut seq = 0;
+    hk_frame(
+        &mut gs,
+        &peer,
+        vec![hk_subscribe_to(&topics[0])],
+        vec![random_message(&mut seq, &topics)],
+        Vec::new(),
+    );
+
+    // Our subscription went out at connection time; the peer's subscription put it in the mesh.
+    let (waiting, receivers) = hk_waiting(HashMap::from([(peer, receiver)]));
+    assert_eq!(
+        waiting.get(&peer),
+        Some(&vec![
+            ("subscribe", Some(topics[0].clone())),
+            ("graft", Some(topics[0].clone())),
+        ])
+    );
+    assert!(gs.connected_peers[&peer].topics.contains(&topics[0]));
+    assert!(gs.mesh[&topics[0]].contains(&peer));
+    assert_eq!(
+        hk_events(&gs, |event| matches!(event, Event::Subscribed { .. })),
+        1
+    );
+    assert_eq!(hk_delivered(&gs, &peer), 1);
+
+    // Nothing was held back.
+    assert!(!gs.hk_is_admitted(&peer));
+    assert_eq!(gs.hk_gate_counts(), HkGateCounts::default());
+    assert_eq!(gs.hk_gate_counts_of(&peer), HkGateCounts::default());
+
+    // A mark is kept and changes nothing: nothing is sent for it and the peer stays where it is.
+    assert!(gs.hk_admit_peer(&peer));
+    assert!(gs.hk_is_admitted(&peer));
+    assert!(gs.hk_unadmit_peer(&peer));
+    gs.hk_peer_gone(&peer);
+    let (waiting, _) = hk_waiting(receivers);
+    assert!(waiting.is_empty());
+    assert!(gs.connected_peers[&peer].topics.contains(&topics[0]));
+    assert!(gs.mesh[&topics[0]].contains(&peer));
+    assert_eq!(gs.hk_gate_counts(), HkGateCounts::default());
+}
+
+/// With the gate on, nothing is queued for a peer that is not admitted: not at connection time,
+/// not when this node subscribes or unsubscribes, not at a heartbeat. What is held back is
+/// counted on its own and is no failed message.
+#[test]
+fn hk_nothing_is_sent_to_a_peer_before_it_is_admitted() {
+    let (mut gs, _) = hk_gate_network(&["first"], true);
+    assert!(gs.hk_admission_required());
+
+    let peer = PeerId::random();
+    let receiver = hk_connect(&mut gs, peer);
+    let second = Topic::new("second");
+    assert!(gs.subscribe(&second).unwrap());
+    assert!(gs.unsubscribe(&second));
+    assert!(!gs.failed_messages.contains_key(&peer));
+
+    gs.heartbeat();
+    assert_eq!(
+        hk_events(&gs, |event| matches!(event, Event::SlowPeer { .. })),
+        0
+    );
+
+    let (waiting, _) = hk_waiting(HashMap::from([(peer, receiver)]));
+    assert!(waiting.is_empty());
+
+    // One entry at connection time, one for the new subscription and one for its end.
+    let expected = HkGateCounts {
+        sends: 3,
+        ..Default::default()
+    };
+    assert_eq!(gs.hk_gate_counts_of(&peer), expected);
+    assert_eq!(gs.hk_gate_counts(), expected);
+}
+
+/// With the gate on, what a peer outside the gate sends reaches nobody: no event for the
+/// application, no forward, no answer and no control entry; the peer is in no mesh and no
+/// topic set; its message is not marked as seen. Every entry is counted.
+#[test]
+fn hk_a_peer_outside_the_gate_reaches_nobody() {
+    let (mut gs, topics) = hk_gate_network(&["test"], true);
+    let (inside, outside) = (PeerId::random(), PeerId::random());
+    let mut seq = 0;
+
+    // An admitted peer in the mesh, and a message from it in the message cache.
+    let inside_receiver = hk_connect(&mut gs, inside);
+    assert!(gs.hk_admit_peer(&inside));
+    let cached = random_message(&mut seq, &topics);
+    let cached_id = gs.config.message_id(
+        &gs.data_transform
+            .inbound_transform(cached.clone())
+            .unwrap(),
+    );
+    hk_frame(
+        &mut gs,
+        &inside,
+        vec![hk_subscribe_to(&topics[0])],
+        vec![cached],
+        Vec::new(),
+    );
+    assert!(gs.mesh[&topics[0]].contains(&inside));
+    assert_eq!(hk_delivered(&gs, &inside), 1);
+
+    let outside_receiver = hk_connect(&mut gs, outside);
+    let receivers = flush_events(
+        &mut gs,
+        HashMap::from([(inside, inside_receiver), (outside, outside_receiver)]),
+    );
+
+    // The peer outside the gate subscribes, publishes, grafts, advertises and requests.
+    let fresh = random_message(&mut seq, &topics);
+    hk_frame(
+        &mut gs,
+        &outside,
+        vec![hk_subscribe_to(&topics[0])],
+        vec![fresh.clone()],
+        vec![
+            ControlAction::Graft(Graft {
+                topic_hash: topics[0].clone(),
+            }),
+            ControlAction::IHave(IHave {
+                topic_hash: topics[0].clone(),
+                message_ids: vec![MessageId::new(b"not yet seen")],
+            }),
+            ControlAction::IWant(IWant {
+                message_ids: vec![cached_id],
+            }),
+        ],
+    );
+
+    assert!(gs.events.is_empty());
+    let (waiting, receivers) = hk_waiting(receivers);
+    assert!(waiting.is_empty());
+    assert!(!gs.mesh[&topics[0]].contains(&outside));
+    assert!(gs.connected_peers[&outside].topics.is_empty());
+    assert_eq!(gs.gossip_promises.tracked(), 0);
+
+    // Every entry is counted: by peer, and for all peers together. The entries of ours that
+    // were held back are one per peer, at connection time.
+    assert_eq!(
+        gs.hk_gate_counts_of(&outside),
+        HkGateCounts {
+            subscriptions: 1,
+            messages: 1,
+            control: 3,
+            sends: 1,
+        }
+    );
+    assert_eq!(
+        gs.hk_gate_counts(),
+        HkGateCounts {
+            subscriptions: 1,
+            messages: 1,
+            control: 3,
+            sends: 2,
+        }
+    );
+
+    // The message it sent is new when an admitted peer delivers it, and does not go to it.
+    hk_frame(&mut gs, &inside, Vec::new(), vec![fresh], Vec::new());
+    assert_eq!(hk_delivered(&gs, &inside), 1);
+    let (waiting, _) = hk_waiting(receivers);
+    assert!(waiting.get(&outside).is_none());
+}
+
+/// When a peer is admitted, this node's subscriptions are queued for it first. Then the topics
+/// the peer named while it was outside are applied: the last word per topic, for the topics
+/// this node has joined. A second call changes nothing.
+#[test]
+fn hk_admission_sends_our_subscriptions_first_then_applies_the_peers() {
+    let (mut gs, topics) = hk_gate_network(&["first", "second"], true);
+    let peer = PeerId::random();
+    let receiver = hk_connect(&mut gs, peer);
+    gs.events.clear();
+
+    // The peer names both topics and one this node has not joined, then leaves the second.
+    let elsewhere = Topic::new("elsewhere").hash();
+    hk_frame(
+        &mut gs,
+        &peer,
+        vec![
+            hk_subscribe_to(&topics[0]),
+            hk_subscribe_to(&topics[1]),
+            hk_subscribe_to(&elsewhere),
+        ],
+        Vec::new(),
+        Vec::new(),
+    );
+    hk_frame(
+        &mut gs,
+        &peer,
+        vec![hk_unsubscribe_from(&topics[1])],
+        Vec::new(),
+        Vec::new(),
+    );
+    assert!(gs.connected_peers[&peer].topics.is_empty());
+    assert!(gs.events.is_empty());
+    assert_eq!(gs.hk_gate_counts_of(&peer).subscriptions, 4);
+
+    assert!(gs.hk_admit_peer(&peer));
+    assert!(gs.hk_is_admitted(&peer));
+
+    let (waiting, receivers) = hk_waiting(HashMap::from([(peer, receiver)]));
+    let waiting = waiting.get(&peer).cloned().unwrap_or_default();
+    assert_eq!(waiting.len(), 3);
+    let mut announced = waiting[..2].to_vec();
+    announced.sort();
+    assert_eq!(
+        announced,
+        vec![
+            ("subscribe", Some(topics[0].clone())),
+            ("subscribe", Some(topics[1].clone())),
+        ]
+    );
+    assert_eq!(waiting[2], ("graft", Some(topics[0].clone())));
+
+    assert_eq!(
+        gs.connected_peers[&peer].topics.iter().collect::<Vec<_>>(),
+        vec![&topics[0]]
+    );
+    assert!(gs.mesh[&topics[0]].contains(&peer));
+    assert!(!gs.mesh[&topics[1]].contains(&peer));
+    assert_eq!(
+        hk_events(&gs, |event| matches!(event, Event::Subscribed { .. })),
+        1
+    );
+
+    assert!(!gs.hk_admit_peer(&peer));
+    let (waiting, _) = hk_waiting(receivers);
+    assert!(waiting.is_empty());
+
+    // A peer without a connection is not marked.
+    let absent = PeerId::random();
+    assert!(!gs.hk_admit_peer(&absent));
+    assert!(!gs.hk_is_admitted(&absent));
+}
+
+/// A peer is served while it carries the mark. When the mark is taken away it leaves the mesh
+/// and the topic tables, its messages are dropped and nothing of ours reaches it. Marked again,
+/// it is back where it was.
+#[test]
+fn hk_a_peer_is_served_while_it_carries_the_mark() {
+    let (mut gs, topics) = hk_gate_network(&["test"], true);
+    let peer = PeerId::random();
+    let receiver = hk_connect(&mut gs, peer);
+    hk_frame(
+        &mut gs,
+        &peer,
+        vec![hk_subscribe_to(&topics[0])],
+        Vec::new(),
+        Vec::new(),
+    );
+    let mut seq = 0;
+
+    // Marked: the peer is in the mesh, its message is delivered and ours reaches it.
+    assert!(gs.hk_admit_peer(&peer));
+    let receivers = flush_events(&mut gs, HashMap::from([(peer, receiver)]));
+    assert!(gs.mesh[&topics[0]].contains(&peer));
+    hk_frame(
+        &mut gs,
+        &peer,
+        Vec::new(),
+        vec![random_message(&mut seq, &topics)],
+        Vec::new(),
+    );
+    assert_eq!(hk_delivered(&gs, &peer), 1);
+    gs.publish(topics[0].clone(), vec![1, 2, 3]).unwrap();
+    let (waiting, receivers) = hk_waiting(receivers);
+    assert_eq!(
+        waiting.get(&peer),
+        Some(&vec![("publish", Some(topics[0].clone()))])
+    );
+    let held_back = gs.hk_gate_counts_of(&peer);
+
+    // The mark is taken away.
+    gs.events.clear();
+    assert!(gs.hk_unadmit_peer(&peer));
+    assert!(!gs.hk_is_admitted(&peer));
+    assert!(!gs.hk_unadmit_peer(&peer));
+    assert!(!gs.mesh[&topics[0]].contains(&peer));
+    assert!(gs.connected_peers[&peer].topics.is_empty());
+    assert_eq!(
+        hk_events(&gs, |event| matches!(event, Event::Unsubscribed { .. })),
+        1
+    );
+
+    gs.events.clear();
+    hk_frame(
+        &mut gs,
+        &peer,
+        Vec::new(),
+        vec![random_message(&mut seq, &topics)],
+        Vec::new(),
+    );
+    assert!(gs.events.is_empty());
+    assert_eq!(
+        gs.hk_gate_counts_of(&peer).messages,
+        held_back.messages + 1
+    );
+    assert!(matches!(
+        gs.publish(topics[0].clone(), vec![4, 5, 6]),
+        Err(PublishError::NoPeersSubscribedToTopic)
+    ));
+    gs.heartbeat();
+    let (waiting, receivers) = hk_waiting(receivers);
+    assert!(waiting.is_empty());
+
+    // Marked again: our subscription goes out again, and the topic the peer was subscribed to
+    // is applied again.
+    assert!(gs.hk_admit_peer(&peer));
+    let (waiting, _) = hk_waiting(receivers);
+    assert_eq!(
+        waiting.get(&peer),
+        Some(&vec![
+            ("subscribe", Some(topics[0].clone())),
+            ("graft", Some(topics[0].clone())),
+        ])
+    );
+    assert!(gs.connected_peers[&peer].topics.contains(&topics[0]));
+    assert!(gs.mesh[&topics[0]].contains(&peer));
+}
+
+/// With the gate on, an additional connection of an admitted peer gets this node's
+/// subscriptions again, on its start and when the older connection closes, and the peer keeps
+/// its mark. An additional connection of a peer outside the gate gets nothing.
+#[test]
+fn hk_an_additional_connection_is_served_as_its_peer_is() {
+    let (mut gs, mut topics) = hk_gate_network(&["first", "second"], true);
+    topics.sort();
+    let (inside, outside) = (PeerId::random(), PeerId::random());
+    let inside_receiver = hk_connect(&mut gs, inside);
+    let outside_receiver = hk_connect(&mut gs, outside);
+    assert!(gs.hk_admit_peer(&inside));
+    let receivers = flush_events(
+        &mut gs,
+        HashMap::from([(inside, inside_receiver), (outside, outside_receiver)]),
+    );
+    let all_announced = topics
+        .iter()
+        .map(|topic| ("subscribe", Some(topic.clone())))
+        .collect::<Vec<_>>();
+
+    let older = ConnectionId::new_unchecked(0);
+    let additional = ConnectionId::new_unchecked(1);
+    let endpoint = ConnectedPoint::Dialer {
+        address: Multiaddr::empty(),
+        role_override: Endpoint::Dialer,
+        port_use: PortUse::Reuse,
+    };
+    for peer in [inside, outside] {
+        gs.connected_peers
+            .get_mut(&peer)
+            .unwrap()
+            .connections
+            .push(additional);
+        gs.on_swarm_event(FromSwarm::ConnectionEstablished(ConnectionEstablished {
+            peer_id: peer,
+            connection_id: additional,
+            endpoint: &endpoint,
+            failed_addresses: &[],
+            other_established: 1,
+        }));
+    }
+    let (waiting, receivers) = hk_waiting(receivers);
+    let mut announced = waiting.get(&inside).cloned().unwrap_or_default();
+    announced.sort();
+    assert_eq!(announced, all_announced);
+    assert!(waiting.get(&outside).is_none());
+
+    for peer in [inside, outside] {
+        gs.on_swarm_event(FromSwarm::ConnectionClosed(ConnectionClosed {
+            peer_id: peer,
+            connection_id: older,
+            endpoint: &endpoint,
+            remaining_established: 1,
+            cause: None,
+        }));
+    }
+    let (waiting, _) = hk_waiting(receivers);
+    let mut announced = waiting.get(&inside).cloned().unwrap_or_default();
+    announced.sort();
+    assert_eq!(announced, all_announced);
+    assert!(waiting.get(&outside).is_none());
+
+    assert!(gs.hk_is_admitted(&inside));
+    assert!(!gs.hk_is_admitted(&outside));
+}
+
+/// A mark ends with the one call that reports its peer gone: the mark, the topics kept aside
+/// for the peer and its counts are dropped, and a later connection of the same peer id starts
+/// outside the gate.
+#[test]
+fn hk_a_mark_ends_when_its_peer_is_reported_gone() {
+    let (mut gs, topics) = hk_gate_network(&["test"], true);
+    let (marked, unmarked) = (PeerId::random(), PeerId::random());
+    let mut seq = 0;
+
+    // One admitted peer in the mesh, and one outside the gate that has named the topic.
+    hk_connect(&mut gs, marked);
+    hk_connect(&mut gs, unmarked);
+    for peer in [marked, unmarked] {
+        hk_frame(
+            &mut gs,
+            &peer,
+            vec![hk_subscribe_to(&topics[0])],
+            Vec::new(),
+            Vec::new(),
+        );
+    }
+    assert!(gs.hk_admit_peer(&marked));
+    assert!(gs.mesh[&topics[0]].contains(&marked));
+
+    // The last connection of each closes. The mark and the counts wait for the call.
+    disconnect_peer(&mut gs, &marked);
+    disconnect_peer(&mut gs, &unmarked);
+    assert!(!gs.connected_peers.contains_key(&marked));
+    assert!(!gs.mesh[&topics[0]].contains(&marked));
+    assert!(gs.hk_is_admitted(&marked));
+    assert_ne!(gs.hk_gate_counts_of(&unmarked), HkGateCounts::default());
+
+    gs.hk_peer_gone(&marked);
+    gs.hk_peer_gone(&unmarked);
+    assert!(!gs.hk_is_admitted(&marked));
+    assert_eq!(gs.hk_admitted_peers().count(), 0);
+    assert_eq!(gs.hk_gate_counts_by_peer().count(), 0);
+    assert_eq!(gs.hk_gate_counts_of(&unmarked), HkGateCounts::default());
+    // The counts for all peers together stay.
+    assert_eq!(gs.hk_gate_counts().subscriptions, 2);
+
+    // A new connection of the peer that was admitted starts outside the gate.
+    let receiver = hk_connect(&mut gs, marked);
+    gs.events.clear();
+    hk_frame(
+        &mut gs,
+        &marked,
+        Vec::new(),
+        vec![random_message(&mut seq, &topics)],
+        Vec::new(),
+    );
+    assert!(gs.events.is_empty());
+    let (waiting, _) = hk_waiting(HashMap::from([(marked, receiver)]));
+    assert!(waiting.is_empty());
+    assert_eq!(
+        gs.hk_gate_counts_of(&marked),
+        HkGateCounts {
+            messages: 1,
+            sends: 1,
+            ..Default::default()
+        }
+    );
+
+    // What the other peer named on its earlier connection is not kept: admitted on a new
+    // connection, it is in no topic until it names one again.
+    let receiver = hk_connect(&mut gs, unmarked);
+    assert!(gs.hk_admit_peer(&unmarked));
+    assert!(gs.connected_peers[&unmarked].topics.is_empty());
+    assert!(!gs.mesh[&topics[0]].contains(&unmarked));
+    let (waiting, _) = hk_waiting(HashMap::from([(unmarked, receiver)]));
+    assert_eq!(
+        waiting.get(&unmarked),
+        Some(&vec![("subscribe", Some(topics[0].clone()))])
+    );
+}
+
+/// An entry held back at the gate is no failed message, whatever its kind, and nothing is
+/// queued for it.
+#[test]
+fn hk_an_entry_held_back_at_the_gate_is_no_failed_message() {
+    let (mut gs, topics) = hk_gate_network(&["test"], true);
+    let peer = PeerId::random();
+    let receiver = hk_connect(&mut gs, peer);
+    let mut seq = 0;
+
+    let message = random_message(&mut seq, &topics);
+    assert!(!gs.send_message(
+        peer,
+        RpcOut::Publish {
+            message: message.clone(),
+            timeout: Delay::new(Duration::from_secs(60)),
+        },
+    ));
+    assert!(!gs.send_message(
+        peer,
+        RpcOut::Forward {
+            message,
+            timeout: Delay::new(Duration::from_secs(60)),
+        },
+    ));
+    assert!(!gs.send_message(
+        peer,
+        RpcOut::Graft(Graft {
+            topic_hash: topics[0].clone(),
+        }),
+    ));
+    assert!(!gs.send_message(
+        peer,
+        RpcOut::IHave(IHave {
+            topic_hash: topics[0].clone(),
+            message_ids: Vec::new(),
+        }),
+    ));
+
+    assert!(!gs.failed_messages.contains_key(&peer));
+    let (waiting, _) = hk_waiting(HashMap::from([(peer, receiver)]));
+    assert!(waiting.is_empty());
+    // One entry at connection time and the four above.
+    assert_eq!(gs.hk_gate_counts_of(&peer).sends, 5);
+}
+
+/// An entry held back at the gate moves no metric; the same entry for an admitted peer is a
+/// sent message.
+#[cfg(feature = "metrics")]
+#[test]
+fn hk_an_entry_held_back_at_the_gate_moves_no_metric() {
+    fn encoded(registry: &Registry) -> String {
+        let mut text = String::new();
+        prometheus_client::encoding::text::encode(&mut text, registry).unwrap();
+        text
+    }
+    fn forward(message: RawMessage) -> RpcOut {
+        RpcOut::Forward {
+            message,
+            timeout: Delay::new(Duration::from_secs(60)),
+        }
+    }
+
+    let mut registry = Registry::default();
+    let mut gs: Behaviour = Behaviour::new(
+        MessageAuthenticity::Signed(Keypair::generate_ed25519()),
+        Config::default(),
+    )
+    .unwrap()
+    .with_metrics(&mut registry, MetricsConfig::default());
+    let topic = Topic::new("test");
+    gs.subscribe(&topic).unwrap();
+    let topics = vec![topic.hash()];
+    gs.hk_require_admission(true);
+
+    let peer = PeerId::random();
+    hk_connect(&mut gs, peer);
+    let mut seq = 0;
+
+    let before = encoded(&registry);
+    assert!(!gs.send_message(peer, forward(random_message(&mut seq, &topics))));
+    assert_eq!(encoded(&registry), before);
+
+    assert!(gs.hk_admit_peer(&peer));
+    let before = encoded(&registry);
+    assert!(gs.send_message(peer, forward(random_message(&mut seq, &topics))));
+    assert_ne!(encoded(&registry), before);
+}
+
+/// The gate set after peers have connected moves the peers without a mark: out of gossip when
+/// it is turned on, with nothing sent to them, and back in when it is turned off.
+#[test]
+fn hk_the_gate_set_later_moves_the_peers_without_a_mark() {
+    let (mut gs, peers, receivers, topics) = inject_nodes1()
+        .peer_no(2)
+        .topics(vec!["test".into()])
+        .to_subscribe(true)
+        .create_network();
+    assert!(gs.hk_admit_peer(&peers[0]));
+    let receivers = flush_events(&mut gs, receivers);
+
+    gs.hk_require_admission(true);
+    assert!(gs.mesh[&topics[0]].contains(&peers[0]));
+    assert!(gs.connected_peers[&peers[0]].topics.contains(&topics[0]));
+    assert!(!gs.mesh[&topics[0]].contains(&peers[1]));
+    assert!(gs.connected_peers[&peers[1]].topics.is_empty());
+    let (waiting, receivers) = hk_waiting(receivers);
+    assert!(waiting.is_empty());
+
+    gs.hk_require_admission(false);
+    assert!(gs.connected_peers[&peers[1]].topics.contains(&topics[0]));
+    assert!(gs.mesh[&topics[0]].contains(&peers[1]));
+    let (waiting, _) = hk_waiting(receivers);
+    assert_eq!(
+        waiting.get(&peers[1]),
+        Some(&vec![
+            ("subscribe", Some(topics[0].clone())),
+            ("graft", Some(topics[0].clone())),
+        ])
+    );
+    assert!(waiting.get(&peers[0]).is_none());
+}
+
+/// A message id that was released is taken as new once more: the next copy of the message is
+/// delivered again and holds the id from then on. Releasing an id that is not held changes
+/// nothing.
+#[test]
+fn hk_a_released_message_id_is_taken_as_new_again() {
+    let (mut gs, peers, _, topics) = inject_nodes1()
+        .peer_no(2)
+        .topics(vec!["test".into()])
+        .to_subscribe(true)
+        .create_network();
+    gs.events.clear();
+    let mut seq = 0;
+    let message = random_message(&mut seq, &topics);
+    let msg_id = gs.config.message_id(
+        &gs.data_transform
+            .inbound_transform(message.clone())
+            .unwrap(),
+    );
+
+    gs.handle_received_message(message.clone(), &peers[0]);
+    assert_eq!(hk_delivered(&gs, &peers[0]), 1);
+
+    // While the id is held, a further copy is not delivered.
+    gs.handle_received_message(message.clone(), &peers[1]);
+    assert_eq!(hk_delivered(&gs, &peers[1]), 0);
+
+    // Released once; a second release finds nothing.
+    assert!(gs.hk_release_message_id(&msg_id));
+    assert!(!gs.hk_release_message_id(&msg_id));
+    gs.handle_received_message(message.clone(), &peers[1]);
+    assert_eq!(hk_delivered(&gs, &peers[1]), 1);
+
+    // The id is held again from that copy on.
+    gs.handle_received_message(message, &peers[0]);
+    assert_eq!(hk_delivered(&gs, &peers[0]), 1);
+
+    assert!(!gs.hk_release_message_id(&MessageId::new(b"never seen")));
+}
+
+/// With validation by the application: a message that was set aside without a verdict on its
+/// content and whose id was released is not relayed; the copy another peer delivers afterwards
+/// is delivered and, once accepted, relayed.
+#[test]
+fn hk_a_message_set_aside_and_released_is_relayed_when_it_comes_again() {
+    let config = ConfigBuilder::default()
+        .validate_messages()
+        .build()
+        .unwrap();
+    let (mut gs, peers, receivers, topics) = inject_nodes1()
+        .peer_no(3)
+        .topics(vec!["test".into()])
+        .to_subscribe(true)
+        .gs_config(config)
+        .create_network();
+    let receivers = flush_events(&mut gs, receivers);
+    let mut seq = 0;
+    let mut message = random_message(&mut seq, &topics);
+    message.validated = false;
+    let msg_id = gs.config.message_id(
+        &gs.data_transform
+            .inbound_transform(message.clone())
+            .unwrap(),
+    );
+
+    // The first copy is delivered, set aside, and its id released.
+    gs.handle_received_message(message.clone(), &peers[0]);
+    assert_eq!(hk_delivered(&gs, &peers[0]), 1);
+    assert!(gs.report_message_validation_result(
+        &msg_id,
+        &peers[0],
+        MessageAcceptance::Ignore
+    ));
+    assert!(gs.hk_release_message_id(&msg_id));
+    let (waiting, receivers) = hk_waiting(receivers);
+    assert!(waiting.is_empty());
+
+    // The copy of another peer is delivered and, once accepted, goes to the other mesh peers.
+    gs.handle_received_message(message, &peers[1]);
+    assert_eq!(hk_delivered(&gs, &peers[1]), 1);
+    assert!(gs.report_message_validation_result(
+        &msg_id,
+        &peers[1],
+        MessageAcceptance::Accept
+    ));
+    let (waiting, _) = hk_waiting(receivers);
+    let relayed = vec![("forward", Some(topics[0].clone()))];
+    assert_eq!(waiting.get(&peers[0]), Some(&relayed));
+    assert_eq!(waiting.get(&peers[2]), Some(&relayed));
+    assert!(waiting.get(&peers[1]).is_none());
+}
+
+// ------------------------------------------------------------------------------------------
+// HK: tests of the weight of what waits for a peer, of the measure of a peer that takes
+// nothing, and of the count of connection handlers that stopped.
+// ------------------------------------------------------------------------------------------
+
+/// A message of `bytes` payload bytes on `topic`.
+fn hk_message_of(topic: &TopicHash, bytes: usize) -> RawMessage {
+    RawMessage {
+        source: None,
+        data: vec![0u8; bytes],
+        sequence_number: None,
+        topic: topic.clone(),
+        signature: None,
+        key: None,
+        validated: true,
+    }
+}
+
+/// A forwarded message of `bytes` payload bytes whose timeout does not pass during a test.
+fn hk_forward_of(topic: &TopicHash, bytes: usize) -> RpcOut {
+    RpcOut::Forward {
+        message: hk_message_of(topic, bytes),
+        timeout: Delay::new(Duration::from_secs(600)),
+    }
+}
+
+/// A published message of `bytes` payload bytes whose timeout does not pass during a test.
+fn hk_publish_of(topic: &TopicHash, bytes: usize) -> RpcOut {
+    RpcOut::Publish {
+        message: hk_message_of(topic, bytes),
+        timeout: Delay::new(Duration::from_secs(600)),
+    }
+}
+
+/// What a connection handler does with an entry it sends: it takes the next entry out of the
+/// peer's queue and hands it to its stream.
+fn hk_take(receiver: &mut Receiver) -> Option<RpcOut> {
+    use futures::StreamExt;
+
+    let rpc = receiver.next().now_or_never().flatten();
+    if rpc.is_some() {
+        receiver.hk_handed_to_stream();
+    }
+    rpc
+}
+
+/// A node with one connected peer that is subscribed to the one topic the node has joined, and
+/// nothing waiting for that peer.
+fn hk_one_subscribed_peer() -> (Behaviour, PeerId, Receiver, TopicHash) {
+    let (mut gs, peers, receivers, topics) = inject_nodes1()
+        .peer_no(1)
+        .topics(vec!["test".into()])
+        .to_subscribe(true)
+        .create_network();
+    let mut receivers = flush_events(&mut gs, receivers);
+    let receiver = receivers.remove(&peers[0]).unwrap();
+    (gs, peers[0], receiver, topics[0].clone())
+}
+
+/// With the forwarded messages that wait for a peer at their bound, a further forward is
+/// dropped and counted as when its queue is full, and a message this node publishes is queued
+/// all the same and is the first entry the peer's handler takes.
+#[test]
+fn hk_a_publish_is_queued_for_a_peer_whose_forwards_are_at_their_bound() {
+    let (mut gs, peer, mut receiver, topic) = hk_one_subscribed_peer();
+    assert_eq!(gs.hk_forward_bytes_bound(), MAX_PENDING_FORWARD_BYTES);
+
+    let quarter = MAX_PENDING_FORWARD_BYTES / 4;
+    for _ in 0..4 {
+        assert!(gs.send_message(peer, hk_forward_of(&topic, quarter)));
+    }
+    assert_eq!(gs.hk_waiting_forward_bytes(&peer), MAX_PENDING_FORWARD_BYTES);
+
+    assert!(!gs.send_message(peer, hk_forward_of(&topic, 1)));
+    assert_eq!(gs.hk_forwards_over_bound_of(&peer), 1);
+    assert_eq!(gs.hk_forwards_over_bound(), 1);
+    let failed = gs.failed_messages.get(&peer).cloned().unwrap();
+    assert_eq!(
+        (
+            failed.non_priority,
+            failed.forward,
+            failed.priority,
+            failed.publish
+        ),
+        (1, 1, 0, 0)
+    );
+
+    // A published message of the size of a vote.
+    let vote = 10 * 1024;
+    gs.publish(topic.clone(), vec![7u8; vote]).unwrap();
+    assert_eq!(gs.hk_waiting_publish_bytes(&peer), vote);
+    assert_eq!(gs.hk_publishes_over_bound_of(&peer), 0);
+    assert_eq!(gs.hk_publishes_over_bound(), 0);
+
+    assert!(matches!(
+        hk_take(&mut receiver),
+        Some(RpcOut::Publish { .. })
+    ));
+    assert_eq!(gs.hk_waiting_publish_bytes(&peer), 0);
+    assert_eq!(gs.hk_waiting_forward_bytes(&peer), MAX_PENDING_FORWARD_BYTES);
+}
+
+/// With the published messages that wait for a peer at their own bound, a further message is
+/// refused for that peer with the answer a full queue gives, and is counted. Forwarded messages
+/// are queued for the peer as before.
+#[test]
+fn hk_a_publish_over_the_bound_of_the_publishes_is_refused_as_with_a_full_queue() {
+    let (mut gs, peer, _receiver, topic) = hk_one_subscribed_peer();
+    assert_eq!(gs.hk_publish_bytes_bound(), MAX_PENDING_PUBLISH_BYTES);
+
+    let third = MAX_PENDING_PUBLISH_BYTES / 3;
+    for _ in 0..3 {
+        assert!(gs.send_message(peer, hk_publish_of(&topic, third)));
+    }
+    assert_eq!(gs.hk_waiting_publish_bytes(&peer), MAX_PENDING_PUBLISH_BYTES);
+
+    let err = gs.publish(topic.clone(), vec![7u8; 42]).unwrap_err();
+    assert!(matches!(err, PublishError::AllQueuesFull(1)));
+    assert_eq!(gs.hk_publishes_over_bound_of(&peer), 1);
+    assert_eq!(gs.hk_publishes_over_bound(), 1);
+    assert_eq!(gs.hk_waiting_publish_bytes(&peer), MAX_PENDING_PUBLISH_BYTES);
+    let failed = gs.failed_messages.get(&peer).cloned().unwrap();
+    assert_eq!(
+        (
+            failed.priority,
+            failed.publish,
+            failed.non_priority,
+            failed.forward
+        ),
+        (1, 1, 0, 0)
+    );
+
+    assert!(gs.send_message(peer, hk_forward_of(&topic, 1_000)));
+    assert_eq!(gs.hk_waiting_forward_bytes(&peer), 1_000);
+    assert_eq!(gs.hk_forwards_over_bound(), 0);
+}
+
+/// The measure of a peer that takes nothing is kept for each peer: it starts when a published
+/// message waits for the peer, stays while the peer takes nothing, and ends when the peer's
+/// handler has handed to its stream what waited. Nothing is reported and nothing is closed for
+/// it, and it ends with the peer's last connection.
+#[test]
+fn hk_the_measure_of_a_peer_that_takes_nothing_is_kept_for_each_peer() {
+    let (mut gs, peers, receivers, topics) = inject_nodes1()
+        .peer_no(2)
+        .topics(vec!["test".into()])
+        .to_subscribe(true)
+        .create_network();
+    let mut receivers = flush_events(&mut gs, receivers);
+    assert!(gs.hk_stalled_peers().is_empty());
+    assert_eq!(gs.hk_stalled_since(&peers[0]), None);
+    assert_eq!(gs.hk_stalled_for(&peers[0]), None);
+
+    // A published message waits for both peers.
+    let before = Instant::now();
+    gs.publish(topics[0].clone(), vec![7u8; 100]).unwrap();
+    let after = Instant::now();
+    let first = gs
+        .hk_stalled_since(&peers[0])
+        .expect("a published message waits for the peer");
+    let second = gs
+        .hk_stalled_since(&peers[1])
+        .expect("a published message waits for the peer");
+    assert!(before <= first && first <= after);
+    assert!(before <= second && second <= after);
+    assert_eq!(gs.hk_stalled_peers().len(), 2);
+
+    // It stays while neither peer takes anything, also over a heartbeat.
+    sleep(Duration::from_millis(5));
+    gs.heartbeat();
+    assert_eq!(gs.hk_stalled_since(&peers[0]), Some(first));
+    assert_eq!(gs.hk_stalled_since(&peers[1]), Some(second));
+
+    // The handler of the first peer hands the message to its stream: nothing waits for it.
+    assert!(matches!(
+        hk_take(receivers.get_mut(&peers[0]).unwrap()),
+        Some(RpcOut::Publish { .. })
+    ));
+    assert_eq!(gs.hk_entries_taken(&peers[0]), 1);
+    assert_eq!(gs.hk_waiting_publish_bytes(&peers[0]), 0);
+    assert_eq!(gs.hk_stalled_since(&peers[0]), None);
+    assert_eq!(gs.hk_stalled_for(&peers[0]), None);
+
+    // The second peer took nothing: its measure is where it was.
+    assert_eq!(gs.hk_entries_taken(&peers[1]), 0);
+    assert_eq!(gs.hk_waiting_publish_bytes(&peers[1]), 100);
+    assert_eq!(gs.hk_stalled_since(&peers[1]), Some(second));
+    assert!(gs.hk_stalled_for(&peers[1]).unwrap() >= Duration::from_millis(5));
+    let stalled = gs.hk_stalled_peers();
+    assert_eq!(stalled.len(), 1);
+    assert_eq!(stalled[0].0, peers[1]);
+    assert!(stalled[0].1 >= Duration::from_millis(5));
+
+    // Nothing was reported for it and the peer is connected as before.
+    assert_eq!(
+        hk_events(&gs, |event| matches!(event, Event::SlowPeer { .. })),
+        0
+    );
+    assert!(!gs.failed_messages.contains_key(&peers[1]));
+    assert!(gs.connected_peers.contains_key(&peers[1]));
+
+    // The measure ends with the peer's last connection. A peer that is not connected has none.
+    disconnect_peer(&mut gs, &peers[1]);
+    assert_eq!(gs.hk_stalled_since(&peers[1]), None);
+    assert!(gs.hk_stalled_peers().is_empty());
+    assert_eq!(gs.hk_stalled_since(&PeerId::random()), None);
+}
+
+/// For a peer that takes what it is sent nothing weighs on its queue, no measure runs and
+/// nothing is held back.
+#[test]
+fn hk_a_peer_that_takes_what_it_is_sent_has_no_weight_and_no_measure() {
+    let (mut gs, peer, mut receiver, topic) = hk_one_subscribed_peer();
+
+    for round in 0..50u8 {
+        gs.publish(topic.clone(), vec![round; 1_000]).unwrap();
+        assert!(gs.send_message(peer, hk_forward_of(&topic, 1_000)));
+        assert!(matches!(
+            hk_take(&mut receiver),
+            Some(RpcOut::Publish { .. })
+        ));
+        assert!(matches!(
+            hk_take(&mut receiver),
+            Some(RpcOut::Forward { .. })
+        ));
+        assert_eq!(gs.hk_stalled_since(&peer), None);
+    }
+
+    assert_eq!(gs.hk_waiting_publish_bytes(&peer), 0);
+    assert_eq!(gs.hk_waiting_forward_bytes(&peer), 0);
+    assert_eq!(gs.hk_entries_taken(&peer), 100);
+    assert_eq!(gs.hk_publishes_over_bound(), 0);
+    assert_eq!(gs.hk_forwards_over_bound(), 0);
+    assert!(!gs.failed_messages.contains_key(&peer));
+    assert!(gs.hk_stalled_peers().is_empty());
+}
+
+/// An entry that is held back at the admission gate does not weigh on the peer's queue and
+/// starts no measure.
+#[test]
+fn hk_an_entry_held_back_at_the_gate_has_no_weight_and_starts_no_measure() {
+    let (mut gs, topics) = hk_gate_network(&["test"], true);
+    let peer = PeerId::random();
+    let _receiver = hk_connect(&mut gs, peer);
+
+    assert!(!gs.send_message(peer, hk_publish_of(&topics[0], 100)));
+    assert!(!gs.send_message(peer, hk_forward_of(&topics[0], 100)));
+
+    assert_eq!(gs.hk_waiting_publish_bytes(&peer), 0);
+    assert_eq!(gs.hk_waiting_forward_bytes(&peer), 0);
+    assert_eq!(gs.hk_stalled_since(&peer), None);
+    assert_eq!(gs.hk_publishes_over_bound(), 0);
+    assert_eq!(gs.hk_forwards_over_bound(), 0);
+}
+
+/// The report of a connection handler that has stopped is counted once, for its peer and for
+/// all peers together, and nothing else follows from it: no event, nothing queued, and the peer
+/// stays connected and in its mesh. The number of a peer ends with its last connection.
+#[test]
+fn hk_a_handler_that_stopped_is_counted_once_for_its_peer() {
+    let (mut gs, peers, receivers, topics) = inject_nodes1()
+        .peer_no(2)
+        .topics(vec!["test".into()])
+        .to_subscribe(true)
+        .create_network();
+    let receivers = flush_events(&mut gs, receivers);
+    assert_eq!(gs.hk_handlers_stopped(), 0);
+    assert_eq!(gs.hk_handlers_stopped_of(&peers[0]), 0);
+    let in_mesh = gs.mesh[&topics[0]].contains(&peers[0]);
+
+    gs.on_connection_handler_event(
+        peers[0],
+        ConnectionId::new_unchecked(0),
+        HandlerEvent::SubstreamAttemptsExhausted,
+    );
+
+    assert_eq!(gs.hk_handlers_stopped_of(&peers[0]), 1);
+    assert_eq!(gs.hk_handlers_stopped_of(&peers[1]), 0);
+    assert_eq!(gs.hk_handlers_stopped(), 1);
+
+    assert!(gs.events.is_empty());
+    assert!(!gs.failed_messages.contains_key(&peers[0]));
+    assert!(gs.connected_peers.contains_key(&peers[0]));
+    assert_eq!(gs.mesh[&topics[0]].contains(&peers[0]), in_mesh);
+    let (waiting, _) = hk_waiting(receivers);
+    assert!(waiting.is_empty());
+
+    disconnect_peer(&mut gs, &peers[0]);
+    assert_eq!(gs.hk_handlers_stopped_of(&peers[0]), 0);
+    assert_eq!(gs.hk_handlers_stopped(), 1);
+}

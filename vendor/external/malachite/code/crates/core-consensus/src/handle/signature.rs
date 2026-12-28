@@ -18,6 +18,9 @@ where
     Ok(valid)
 }
 
+// HK: the driver asks for its votes through `try_sign_vote`; this form is kept for a caller
+// that cannot go on without the signature.
+#[allow(dead_code)]
 pub async fn sign_vote<Ctx>(co: &Co<Ctx>, vote: Ctx::Vote) -> Result<SignedVote<Ctx>, Error<Ctx>>
 where
     Ctx: Context,
@@ -43,6 +46,57 @@ where
     );
 
     Ok(signed_proposal)
+}
+
+/// HK: ask this node's signer for the signature of a vote, for a caller that goes on without
+/// it when the signer gives none.
+///
+/// `Ok(Some(signed_vote))`: the signer signed (the effect was resumed with the signed vote).
+/// `Ok(None)`: the signer gave no signature for this request (the effect was resumed with
+/// [`Resume::Continue`]); nothing was signed, and the caller leaves out the steps that need
+/// the signed vote. Any other resume value is [`Error::UnexpectedResume`].
+pub async fn try_sign_vote<Ctx>(
+    co: &Co<Ctx>,
+    vote: Ctx::Vote,
+) -> Result<Option<SignedVote<Ctx>>, Error<Ctx>>
+where
+    Ctx: Context,
+{
+    match co
+        .yield_(Effect::SignVote(vote, Default::default()))
+        .await
+    {
+        Resume::SignedVote(signed_vote) => Ok(Some(signed_vote)),
+        Resume::Continue => Ok(None),
+        resume => Err(Error::UnexpectedResume(
+            resume,
+            "Resume::SignedVote(signed_vote) | Resume::Continue",
+        )),
+    }
+}
+
+/// HK: ask this node's signer for the signature of a proposal, for a caller that goes on
+/// without it when the signer gives none. The answers are those of [`try_sign_vote`]:
+/// `Ok(Some(signed_proposal))`, `Ok(None)` when the signer gave no signature, and
+/// [`Error::UnexpectedResume`] for any other resume value.
+pub async fn try_sign_proposal<Ctx>(
+    co: &Co<Ctx>,
+    proposal: Ctx::Proposal,
+) -> Result<Option<SignedProposal<Ctx>>, Error<Ctx>>
+where
+    Ctx: Context,
+{
+    match co
+        .yield_(Effect::SignProposal(proposal, Default::default()))
+        .await
+    {
+        Resume::SignedProposal(signed_proposal) => Ok(Some(signed_proposal)),
+        Resume::Continue => Ok(None),
+        resume => Err(Error::UnexpectedResume(
+            resume,
+            "Resume::SignedProposal(signed_proposal) | Resume::Continue",
+        )),
+    }
 }
 
 pub async fn verify_commit_certificate<Ctx>(

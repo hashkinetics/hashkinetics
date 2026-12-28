@@ -22,8 +22,8 @@ use hk_wallet::{
 };
 
 use crate::demo::{
-    account_nonce, balance, chain_height, dollars, receipt, rpc, submit, usd, wait, wait_tx,
-    Wallet,
+    account_nonce, balance, chain_height, dollars, expect_refusal, rpc, submit, usd, wait,
+    wait_tx, Wallet,
 };
 use crate::demo_shielded::{pool_notes, r32, take_proof};
 
@@ -237,15 +237,12 @@ pub fn run(base: &str, prover: &str) -> eyre::Result<()> {
     println!("ACT 5 · The rogue agent tries to overspend the FAMILY budget");
     println!("        its own leaf allows $10 — but the $20 family envelope has $7 left ($8 + $5 spent):");
     let rogue = submit(base, &c.sign(Tx::MandateSpend { leaf: mc, to: merchant.id, amount: 10 * M }));
-    let mut iconic = String::new();
-    wait("consensus verdict", || {
-        if let Some(r) = receipt(base, &rogue) {
-            println!("        ⛔ {r}");
-            iconic = r;
-            true
-        } else { false }
-    });
-    c.rollback();
+    // The verdict comes as a `rejected` receipt of a block or as the node's "not proposed"
+    // (the node that builds the block leaves out what the chain would refuse): the step
+    // passes on either, prints which one it got, and reads the chain's words from it.
+    let iconic = expect_refusal(base, "consensus verdict", "        ", &rogue, &mut c)?
+        .map(|r| r.words().to_string())
+        .unwrap_or_default();
     if !iconic.contains("insufficient buffer") {
         eyre::bail!("expected the envelope refusal, got: {iconic}");
     }

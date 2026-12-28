@@ -266,8 +266,8 @@ where
         // height is asserted equal to ours above, and every vote here is built from that
         // height, so the assertion holds. A vote that passes is applied below as a
         // `DriverInput::Vote`; a vote that fails is not applied. The rebroadcast timeout
-        // of the certificate's round is cancelled after the loop, whatever the votes were
-        // (the `perform!` below).
+        // of the certificate's round is cancelled after the loop, whatever the votes were,
+        // unless this node keeps a vote without a signature (below the loop).
         if !verify_signed_vote(co, state, &vote).await? {
             continue;
         }
@@ -278,10 +278,16 @@ where
         journal_and_apply_vote(co, state, metrics, vote).await?;
     }
 
-    perform!(
-        co,
-        Effect::CancelTimeout(Timeout::rebroadcast(certificate.round), Default::default())
-    );
+    // HK: a node that keeps a vote without a signature keeps its rebroadcast timeout. That
+    // timeout is what asks the signer for the vote again (`on_rebroadcast_timeout`), so it runs
+    // until the vote is signed or its round ends. A timeout of a round the node has left is
+    // ignored when it ends (`on_timeout_elapsed`), so keeping it costs nothing.
+    if !state.has_unsigned_vote() {
+        perform!(
+            co,
+            Effect::CancelTimeout(Timeout::rebroadcast(certificate.round), Default::default())
+        );
+    }
 
     Ok(())
 }

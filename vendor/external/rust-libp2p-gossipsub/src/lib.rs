@@ -117,7 +117,7 @@ mod types;
 pub use metrics::Config as MetricsConfig;
 
 pub use self::{
-    behaviour::{Behaviour, Event, MessageAuthenticity},
+    behaviour::{Behaviour, Event, HkGateCounts, MessageAuthenticity},
     config::{Config, ConfigBuilder, ValidationMode, Version},
     error::{ConfigBuilderError, PublishError, SubscriptionError, ValidationError},
     peer_score::{

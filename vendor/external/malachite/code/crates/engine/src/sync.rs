@@ -14,7 +14,7 @@ use tracing::{debug, error, info, warn, Instrument};
 
 use crate::consensus::{ConsensusMsg, ConsensusRef};
 use crate::host::{HostMsg, HostRef};
-use crate::network::{NetworkEvent, NetworkMsg, NetworkRef, Status};
+use crate::network::{HkLogLimit, NetworkEvent, NetworkMsg, NetworkRef, Status};
 use crate::util::ticker::ticker;
 use crate::util::timers::{TimeoutElapsed, TimerScheduler};
 use malachitebft_codec as codec;
@@ -74,6 +74,21 @@ pub struct InflightRequest<Ctx: Context> {
 }
 
 pub type InflightRequests<Ctx> = HashMap<OutboundRequestId, InflightRequest<Ctx>>;
+
+/// HK: a request of this node got its answer, so it is in flight no more: its entry is
+/// taken out of the requests in flight and returned (`None` when none is held under this
+/// id, as for a request whose timeout ended before the answer came).
+///
+/// An entry is put in when a request is sent and is read in one place only, where the
+/// timeout of a request ends. The answer cancels that timeout, so nothing reads the entry
+/// of an answered request again; taken out here, the requests in flight hold the requests
+/// that wait for an answer and no others, however many requests the process sends.
+pub fn hk_request_answered<T>(
+    inflight: &mut HashMap<OutboundRequestId, T>,
+    request_id: &OutboundRequestId,
+) -> Option<T> {
+    inflight.remove(request_id)
+}
 
 #[derive_where(Debug)]
 pub enum Msg<Ctx: Context> {
@@ -354,6 +369,9 @@ where
                         };
 
                         // check if adding this value would exceed the max-response limit
+                        //
+                        // HK: the lines of this loop follow the rate of the peers' requests, so
+                        // each is written at most once per interval with the number held back.
                         if response_size_bytes + total_value_size_bytes
                             > self.sync_config.max_response_size
                         {
@@ -361,15 +379,22 @@ where
                             // larger than the budget travels alone (the request-response frame
                             // decides whether a peer can take it).
                             if values.is_empty() {
-                                info!(
-                                    "First value of the range (height {}, {} bytes) is larger than the response budget ({} bytes): it travels alone",
-                                    height, total_value_size_bytes, self.sync_config.max_response_size
-                                );
+                                static TRAVELS_ALONE: HkLogLimit = HkLogLimit::new();
+                                if let Some(held_back) = TRAVELS_ALONE.admit() {
+                                    info!(
+                                        held_back,
+                                        "First value of the range (height {}, {} bytes) is larger than the response budget ({} bytes): it travels alone",
+                                        height, total_value_size_bytes, self.sync_config.max_response_size
+                                    );
+                                }
                                 values.push(value);
                                 break;
                             }
-                            warn!("Maximum byte size limit ({} bytes) would be exceeded (current: {} + upcoming value: {}), stopping at height {}",
-                              self.sync_config.max_response_size, response_size_bytes, total_value_size_bytes, height);
+                            static BUDGET_REACHED: HkLogLimit = HkLogLimit::new();
+                            if let Some(held_back) = BUDGET_REACHED.admit() {
+                                warn!(held_back, "Maximum byte size limit ({} bytes) would be exceeded (current: {} + upcoming value: {}), stopping at height {}",
+                                  self.sync_config.max_response_size, response_size_bytes, total_value_size_bytes, height);
+                            }
                             break;
                         }
 
@@ -377,15 +402,22 @@ where
                         values.push(value);
 
                         if response_size_bytes == self.sync_config.max_response_size {
-                            info!(
-                                "Reached maximum byte size limit ({} bytes) exactly at height {}",
-                                self.sync_config.max_response_size, height
-                            );
+                            static BUDGET_EXACT: HkLogLimit = HkLogLimit::new();
+                            if let Some(held_back) = BUDGET_EXACT.admit() {
+                                info!(
+                                    held_back,
+                                    "Reached maximum byte size limit ({} bytes) exactly at height {}",
+                                    self.sync_config.max_response_size, height
+                                );
+                            }
 
                             break;
                         }
                     } else {
-                        warn!("Decided value not found for height {height}");
+                        static NOT_FOUND: HkLogLimit = HkLogLimit::new();
+                        if let Some(held_back) = NOT_FOUND.admit() {
+                            warn!(held_back, "Decided value not found for height {height}");
+                        }
                         break;
                     }
 
@@ -412,11 +444,18 @@ where
             }
 
             Msg::NetworkEvent(NetworkEvent::PeerDisconnected(peer_id)) => {
-                info!(%peer_id, "Disconnected from peer");
+                // HK: one line per disconnect would follow the rate at which peers come and go.
+                static DISCONNECTED: HkLogLimit = HkLogLimit::new();
+                if let Some(held_back) = DISCONNECTED.admit() {
+                    info!(%peer_id, held_back, "Disconnected from peer");
+                }
 
                 if state.sync.peers.remove(&peer_id).is_some() {
                     debug!(%peer_id, "Removed disconnected peer");
                 }
+
+                // HK: the sync state keeps nothing of a peer without a connection.
+                state.sync.hk_peer_disconnected(&peer_id);
             }
 
             Msg::NetworkEvent(NetworkEvent::Status(peer_id, status)) => {
@@ -446,6 +485,9 @@ where
             Msg::NetworkEvent(NetworkEvent::SyncResponse(request_id, peer, response)) => {
                 // Cancel the timer associated with the request for which we just received a response
                 state.timers.cancel(&Timeout::Request(request_id.clone()));
+
+                // HK: an answered request is in flight no more (`hk_request_answered`).
+                hk_request_answered(&mut state.inflight, &request_id);
 
                 match response {
                     Some(Response::ValueResponse(value_response)) => {
@@ -513,7 +555,11 @@ where
                     return Ok(());
                 };
 
-                info!(?timeout, "Timeout elapsed");
+                // HK: a peer that does not answer causes this line at the rate of our requests.
+                static TIMEOUT_ELAPSED: HkLogLimit = HkLogLimit::new();
+                if let Some(held_back) = TIMEOUT_ELAPSED.admit() {
+                    info!(?timeout, held_back, "Timeout elapsed");
+                }
 
                 match timeout {
                     Timeout::Request(request_id) => {
@@ -585,8 +631,16 @@ where
 
         let rng = Box::new(rand::rngs::StdRng::from_entropy());
 
+        // HK: the sync state waits one status interval of this node before it asks peers this
+        // node did not dial, and it reads the classes of the peers from the feed of the
+        // process (`malachitebft_sync::handle::hk_set_peer_class`). While no class was given
+        // there, every peer's status sets the target.
+        let mut sync_state: sync::State<Ctx> = sync::State::new(rng, self.sync_config);
+        sync_state.hk_set_status_interval(self.params.status_update_interval);
+        sync_state.hk_follow_class_feed();
+
         Ok(State {
-            sync: sync::State::new(rng, self.sync_config),
+            sync: sync_state,
             timers: Timers::new(Box::new(myself.clone())),
             inflight: HashMap::new(),
             ticker,
@@ -623,5 +677,41 @@ where
     ) -> Result<(), ActorProcessingErr> {
         state.ticker.abort();
         Ok(())
+    }
+}
+
+/// The requests in flight of the sync actor. No actor runs here: the rule is the function
+/// the actor's handler uses when an answer comes.
+#[cfg(test)]
+mod hk_inflight_tests {
+    use super::*;
+
+    fn id(n: u32) -> OutboundRequestId {
+        OutboundRequestId::new(n)
+    }
+
+    /// A request that is sent and answered leaves nothing in the requests in flight,
+    /// however many requests are sent one after the other; a request that waits for its
+    /// answer stays; and an answer for a request that is not in flight changes nothing.
+    #[test]
+    fn an_answered_request_is_in_flight_no_more() {
+        let mut inflight: HashMap<OutboundRequestId, u32> = HashMap::new();
+
+        // One request waits for its answer through all that follows.
+        inflight.insert(id(0), 0);
+
+        for n in 1..=1_000u32 {
+            inflight.insert(id(n), n);
+            assert_eq!(hk_request_answered(&mut inflight, &id(n)), Some(n));
+            assert_eq!(inflight.len(), 1, "an answered request is not kept");
+        }
+
+        // An answer for a request that is not in flight: its timeout ended before.
+        assert_eq!(hk_request_answered(&mut inflight, &id(7)), None);
+        assert_eq!(inflight.len(), 1);
+
+        assert_eq!(inflight.get(&id(0)), Some(&0), "the request that waits is as it was");
+        assert_eq!(hk_request_answered(&mut inflight, &id(0)), Some(0));
+        assert!(inflight.is_empty());
     }
 }

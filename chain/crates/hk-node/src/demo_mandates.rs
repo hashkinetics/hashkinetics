@@ -16,7 +16,9 @@ use hk_primitives::{Amount, H256};
 use hk_state::tx::Tx;
 use hk_wallet::{build_mint, build_output, build_spend, scan, seal_note, WalletKeys};
 
-use crate::demo::{account_nonce, balance, chain_height, dollars, receipt, rpc, submit, usd, wait, Wallet};
+use crate::demo::{
+    account_nonce, balance, chain_height, dollars, expect_refusal, rpc, submit, usd, wait, Refusal, Wallet,
+};
 use crate::demo_shielded::{pool_notes, r32, take_proof};
 
 const M: Amount = 1_000_000;
@@ -156,21 +158,20 @@ pub fn run(base: &str, prover: &str) -> eyre::Result<()> {
 
     println!("[4] agent-c tries $10 — its own leaf allows $20, but the ROOT has $5. Watch consensus...");
     let c_txid = unshield(&mut c, &wc, mc, 10, "agent-c")?;
-    let mut iconic = String::new();
-    wait("agent-c's receipt", || {
-        if let Some(r) = receipt(base, &c_txid) {
-            println!("    ⛔ consensus receipt: {r}");
-            iconic = r;
-            true
-        } else {
-            false
-        }
-    });
-    c.rollback();
+    // The refusal comes as a `rejected` receipt of a block or as the node's "not proposed"
+    // (the node that builds the block leaves out what the chain would refuse): the step
+    // passes on either, prints which one it got, and reads the chain's words from it.
+    let refusal = expect_refusal(base, "agent-c's refusal", "    ", &c_txid, &mut c)?;
+    let iconic = refusal.as_ref().map(|r| r.words().to_string()).unwrap_or_default();
     if !iconic.contains("insufficient buffer at depth 1") {
-        eyre::bail!("expected the iconic ancestor-envelope receipt, got: {iconic}");
+        eyre::bail!("expected the iconic ancestor-envelope refusal, got: {iconic}");
     }
-    println!("    ✓ THE ICONIC RECEIPT — over balances the chain cannot see.");
+    match refusal {
+        Some(Refusal::NotProposed { .. }) => {
+            println!("    ✓ THE ICONIC REFUSAL — over balances the chain cannot see (the node left the transaction out of its block: in no block, not final).")
+        }
+        _ => println!("    ✓ THE ICONIC RECEIPT — over balances the chain cannot see."),
+    }
     println!("    ✓ agent-c's $10 note survives untouched in the pool.\n");
 
     println!("=== P2.4 ===");

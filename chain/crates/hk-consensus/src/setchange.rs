@@ -25,6 +25,11 @@
 //!   * a removal may never empty the set or drop the remaining power below the approving
 //!     supermajority's ability to keep deciding (the set must keep ≥ 1 seat).
 //!
+//! Beside those consensus checks, the operator tools (`hk-node set-change propose | approve |
+//! assemble`) and the RPC door (`hk_submitSetChange`) handle a body only when its window is
+//! at most [`MAX_SET_CHANGE_WINDOW`] blocks wide ([`SetChangeBody::check_window_width`]).
+//! That rule belongs to the tools and the door alone: it never runs at commit or at replay.
+//!
 //! Like `RotationCert`, the cert rides a block (`Batch.set_changes`, wire v2) and takes
 //! effect for height + 1; HK-R6 per-height set history makes sync across the boundary
 //! free. Bincode is positional, so the certificate carries no optional fields.
@@ -64,6 +69,25 @@ const DOM_SET_CHANGE: &str = "hk/v1/set-change";
 /// certificate this refuses would need > ⅔ of the roots to sign an on-its-face absurd
 /// handover.
 pub const MAX_VOTING_POWER: u64 = 1 << 32;
+
+/// The widest window `[not_before, not_after]`, in blocks, that this node's operator tools
+/// (`hk-node set-change propose | approve | assemble`) and its RPC door
+/// (`hk_submitSetChange`) handle — the rule is [`SetChangeBody::check_window_width`].
+///
+/// What it bounds: the window is the time an approved certificate stays usable. A seat's
+/// `approve` signs a body only inside this width, and a certificate needs strictly more
+/// than ⅔ of the voting power, so the width bounds every certificate that seats running
+/// these tools bring into being.
+///
+/// Why 20,000: four times the runbook's recipe (tip + 50 to tip + 5,000) — several hours of
+/// blocks on testnet-1, room to collect the approvals and to submit the certificate.
+/// Approvers who need longer are served by a later `not_before` (the RPC door takes a
+/// window that opens up to its horizon ahead of the tip), not by a wider window.
+///
+/// Not a consensus rule: [`SetChangeBody::check_shape`], [`SetChangeCert::verify_against`]
+/// and [`apply_set_change`] do not look at the width, so a block that carries a certificate
+/// with a wider window commits and replays on every node as it does without this constant.
+pub const MAX_SET_CHANGE_WINDOW: u64 = 20_000;
 
 /// What changes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,6 +219,25 @@ impl SetChangeBody {
                     ));
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// The width rule of the operator tools and the RPC door: the window spans at most
+    /// [`MAX_SET_CHANGE_WINDOW`] blocks (`not_after − not_before`; a width of exactly the
+    /// maximum passes). It is a function of its own and deliberately NOT part of
+    /// [`Self::check_shape`]: `check_shape` runs at commit through
+    /// [`SetChangeCert::verify_against`], and a width rule there would be a consensus rule.
+    /// Here it only makes a tool or an RPC call decline a body, and the text says what the
+    /// operator does next. The subtraction saturates, so the function is total on any body;
+    /// the order of the two ends stays `check_shape`'s rule.
+    pub fn check_window_width(&self) -> Result<(), String> {
+        let width = self.not_after.saturating_sub(self.not_before);
+        if width > MAX_SET_CHANGE_WINDOW {
+            return Err(format!(
+                "set change: the window is {width} blocks wide (not_before {}, not_after {}); the most is {MAX_SET_CHANGE_WINDOW}. Choose a shorter window (the recipe: tip + 50 to tip + 5,000) and propose the body again; for approvers who need longer, choose a later --not-before, not a wider window.",
+                self.not_before, self.not_after
+            ));
         }
         Ok(())
     }
@@ -651,6 +694,83 @@ mod tests {
             let (_, f2) = seat(2, 4);
             let (_, ext) = seat(3, 1);
             assert_eq!(HkValidatorSet::new(vec![f1, f2, ext]).total_voting_power(), 9);
+        });
+    }
+
+    /// An in-shape Admit body with the given window.
+    fn windowed(not_before: u64, not_after: u64) -> SetChangeBody {
+        SetChangeBody { not_before, not_after, ..admit_body(vec![9u8; ROOT_PK_LEN], 9) }
+    }
+
+    #[test]
+    fn a_set_change_window_has_a_maximum_width_at_the_tools() {
+        on_big_stack(|| {
+            // The runbook's recipe, a one-height window and the maximum itself pass.
+            assert!(windowed(1_050, 6_000).check_window_width().is_ok());
+            assert!(windowed(100, 100).check_window_width().is_ok());
+            assert!(windowed(100, 100 + MAX_SET_CHANGE_WINDOW).check_window_width().is_ok());
+            // A window that opens later is not a wider window.
+            assert!(windowed(60_100, 65_100).check_window_width().is_ok());
+
+            // One block more is declined, and the text carries what the operator needs: the
+            // width, both ends, the maximum, the recipe and the way to give approvers longer.
+            let over = windowed(100, 100 + MAX_SET_CHANGE_WINDOW + 1);
+            let e = over.check_window_width().expect_err("one block over the maximum is declined");
+            for part in [
+                "the window is 20001 blocks wide",
+                "not_before 100",
+                "not_after 20101",
+                "the most is 20000",
+                "tip + 50 to tip + 5,000",
+                "propose the body again",
+                "choose a later --not-before, not a wider window",
+            ] {
+                assert!(e.contains(part), "wanted {part:?} in {e}");
+            }
+            // The widest window there is: declined, with its true width.
+            let e = windowed(0, u64::MAX).check_window_width().expect_err("the widest window is declined");
+            assert!(e.contains(&format!("the window is {} blocks wide", u64::MAX)), "{e}");
+
+            // The width is the tools' rule only: the shape check and the full acceptance
+            // check — the ones commit runs — take the same body.
+            assert!(over.check_shape().is_ok());
+            let (r1, v1) = seat(1, 1);
+            let set = HkValidatorSet::new(vec![v1]);
+            let a = Approval::sign(&r1, &over);
+            assert!(cert(&over, &[&a]).verify_against(&set, CHAIN).is_ok());
+        });
+    }
+
+    #[test]
+    fn the_width_of_a_window_is_total_on_an_unordered_body() {
+        // Called alone on a body whose ends are out of order, the width saturates at zero:
+        // nothing wraps into a huge width, nothing panics.
+        let unordered = windowed(200, 100);
+        assert!(unordered.check_window_width().is_ok());
+        assert!(windowed(u64::MAX, 0).check_window_width().is_ok());
+        // The order of the two ends stays the shape check's rule.
+        let e = unordered.check_shape().expect_err("an unordered window is out of shape");
+        assert!(e.contains("not_after < not_before"), "{e}");
+    }
+
+    #[test]
+    fn a_certificate_with_a_wide_window_still_applies_at_commit() {
+        on_big_stack(|| {
+            // A window from height 100 to the end of the height range: far wider than any
+            // window the tools write. At commit only the window's own two ends count.
+            let (r1, v1) = seat(1, 1);
+            let set = HkValidatorSet::new(vec![v1]);
+            let new_root = RootSecret::from_seed(&[9u8; 32]).public_bytes().to_vec();
+            let wide = SetChangeBody { not_before: 100, not_after: u64::MAX, ..admit_body(new_root.clone(), 9) };
+            let a = Approval::sign(&r1, &wide);
+            let c = cert(&wide, &[&a]);
+            assert!(c.verify_against(&set, CHAIN).is_ok());
+            let set2 = apply_set_change(&set, &c, 5_000_000, CHAIN).unwrap().expect("changed");
+            assert_eq!(set2.len(), 2);
+            assert!(set2.iter().any(|v| v.root_pk == new_root));
+            assert!(apply_set_change(&set, &c, u64::MAX, CHAIN).unwrap().is_some());
+            // Below the window's first height the certificate is outside its window.
+            assert!(apply_set_change(&set, &c, 99, CHAIN).is_err());
         });
     }
 }

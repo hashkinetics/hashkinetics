@@ -15,6 +15,25 @@
 //! /health and resolved by an operator with `hk-node attest-ledger … resolve` after checking the
 //! chain. That is what makes `kill -9` at any instant unable to double-mint or double-unlock; on
 //! the Ethereum side the vault's `processed[id]` is checked before every send as a second guard.
+//! Only a receipt of a committed block moves a `submitted` mint on: when the node asked answers
+//! "not proposed" for it (it left the transaction out of a block it built; that is no receipt
+//! and it is not final), the record stays `submitted`, takes a note with the reason once, is
+//! counted on /health under `not_proposed`, and is looked at again every loop.
+//! One mint is in flight at a time: while a deposit or wburn record is `submitted` and has no
+//! receipt, the issuer's account signs nothing new (`mint_in_flight`). Such a record is listed
+//! on /health under `stuck`, and `ok` is false, once it carries the "not proposed" note or
+//! has had no receipt for ten minutes (`stuck_rows`).
+//! A submit that brought no answer of the node is not a refusal: the node may hold the mint.
+//! The record stays `submitting` with a note — an operator's call, like an exit at that
+//! place — and nothing is signed for that event again (`Sent`, `row_after_send`). While
+//! such a record stands it is a flight as well: the issuer's account signs nothing new
+//! (`mint_in_flight`). A `submitting` record without that note, left by a stop of the
+//! process, waits for an operator and holds nothing back.
+//! A submit the node answered "busy" was not taken: its record goes back to `seen`, and the
+//! same mint is signed and sent again at the next loop before any other
+//! (`mint_to_send_again`).
+//! The service reads the ledger at its start only: after `attest-ledger … resolve` it is
+//! started again, and the resolved record counts from then on.
 //!
 //! Trust label: the attestor key is ECDSA because Ethereum verifies nothing else. It never moves a
 //! HashKinetics balance — the mint is signed by the bridge issuer's hash-based account key.
@@ -321,6 +340,12 @@ struct Health {
     reconciled_at: u64,
     reconciled_ok: bool,
     counts: BTreeMap<String, usize>,
+    /// `not_proposed_rows`: mints still `submitted` that the node asked left out of a block
+    /// it built (in no block; not final).
+    not_proposed: usize,
+    /// `stuck_rows`: mints `submitted` that carry the "not proposed" note or have had no
+    /// receipt for longer than `SUBMITTED_WITHOUT_RECEIPT_SECS`.
+    stuck: Vec<Value>,
     needs_review: Vec<Value>,
     held: Vec<Value>,
     last_error: Option<String>,
@@ -329,7 +354,7 @@ struct Health {
 
 fn health_json(h: &Health) -> Value {
     json!({
-        "ok": h.last_error.is_none() && h.reconciled_ok && h.needs_review.is_empty(),
+        "ok": h.last_error.is_none() && h.reconciled_ok && h.needs_review.is_empty() && h.stuck.is_empty(),
         "uptime_secs": now().saturating_sub(h.started),
         "loops": h.loops,
         "eth": {"head": h.eth_head, "safe": h.eth_safe, "cursor": h.eth_cursor, "lag_blocks": h.eth_head.saturating_sub(h.eth_cursor),
@@ -340,6 +365,8 @@ fn health_json(h: &Health) -> Value {
         "reconciliation": {"vault_reserves": h.reserves.to_string(), "supply_minus_burned": h.supply_minus_burned.to_string(),
                            "ok": h.reconciled_ok, "at": h.reconciled_at},
         "counts": h.counts,
+        "not_proposed": h.not_proposed,
+        "stuck": h.stuck,
         "needs_review": h.needs_review,
         "held": h.held,
         "last_error": h.last_error,
@@ -377,9 +404,69 @@ fn serve_health(listen: &str, health: Arc<Mutex<Health>>) -> eyre::Result<()> {
 // HashKinetics side helpers
 // ---------------------------------------------------------------------------------------------
 
-/// Sign + submit one envelope from the issuer directory with the CLI's reserve-then-sign discipline;
-/// returns the txid. `HK_ATTEST_CRASH=after-submit` is the gate's crash hook (exit right after the submit).
-fn hk_submit(dir: &Path, rpc: &str, payload: Tx) -> Result<String, String> {
+/// What became of one mint handed to `hk_submit`.
+#[derive(Debug, PartialEq, Eq)]
+enum Sent {
+    /// The node took the transaction into its pool: the txid.
+    Taken(String),
+    /// Nothing is in the node's pool: nothing was sent, or the node answered that it did not
+    /// accept the transaction, or that it is busy. The issuer's next nonce is set back; the
+    /// event may be submitted again later.
+    NotTaken(String),
+    /// The transaction was sent and no answer says whether the node took it. Nothing is
+    /// written to the issuer's account file, the event is not submitted again by this
+    /// service, and no other mint is signed while its record stands (`mint_in_flight`).
+    Unknown(String),
+}
+
+/// One answer of the node to a submit, as what became of the mint. The node's own
+/// "not accepted" is `NotTaken`, and so is its answer that it is busy (`answer_is_busy`: a
+/// busy node took nothing); a call that failed or timed out, and a body that says neither,
+/// is `Unknown`.
+fn sent_as(answer: demo::SubmitAnswer) -> Sent {
+    match answer {
+        demo::SubmitAnswer::Accepted(txid) => Sent::Taken(txid),
+        demo::SubmitAnswer::Refused(reason) => Sent::NotTaken(format!("the node did not accept the transaction: {reason}")),
+        demo::SubmitAnswer::Unknown(what) => {
+            let busy = serde_json::from_str::<Value>(&what).ok().is_some_and(|body| answer_is_busy(&body));
+            if busy {
+                Sent::NotTaken(format!("{BUSY_WORDS} — the same transaction is sent again at the next loop: {what}"))
+            } else {
+                Sent::Unknown(what)
+            }
+        }
+    }
+}
+
+/// The note of a record whose submit brought no answer begins with these words.
+const NO_ANSWER_WORDS: &str = "sent, and no answer of the node says whether it took the transaction";
+
+/// The reason of a submit the node answered "busy" begins with these words.
+const BUSY_WORDS: &str = "the node answered that it is busy and did not take the transaction";
+
+/// The note of a record that went back to `seen` after a submit the node did not take
+/// begins with these words (`row_after_send`); the reason follows.
+const SUBMIT_FAILED_WORDS: &str = "submit failed: ";
+
+/// The line a mint's record is written to after `hk_submit`: its state and its fields.
+/// `Taken` — `submitted` with the txid. `NotTaken` — back to `seen`, to be submitted again
+/// later. `Unknown` — the record STAYS `submitting`, the state that waits for an operator
+/// and that no loop takes up, with a note that says why.
+fn row_after_send(sent: &Sent) -> (&'static str, Value) {
+    match sent {
+        Sent::Taken(txid) => ("submitted", json!({"hk_txid": txid})),
+        Sent::NotTaken(why) => ("seen", json!({"note": format!("{SUBMIT_FAILED_WORDS}{why}")})),
+        Sent::Unknown(what) => {
+            let what: String = what.chars().take(300).collect();
+            ("submitting", json!({"note": format!("{NO_ANSWER_WORDS} — look for a mint of this event on the chain before resolving: {what}")}))
+        }
+    }
+}
+
+/// The issuer's envelope for `payload`, signed at the account's nonce as the node answers it,
+/// with the CLI's reserve-then-sign discipline: the next nonce is on disk before the envelope
+/// is handed back. An `Err` means that nothing was signed or that nothing can be sent.
+fn hk_sign(dir: &Path, rpc: &str, payload: Tx) -> Result<(AccountFile, hk_state::tx::SignedTx), String> {
     let mut f = AccountFile::load(dir).map_err(|e| e.to_string())?;
     let seed = f.seed_bytes().map_err(|e| e.to_string())?;
     let id = f.id_h256().map_err(|e| e.to_string())?;
@@ -395,28 +482,173 @@ fn hk_submit(dir: &Path, rpc: &str, payload: Tx) -> Result<String, String> {
     let tx = w.sign(payload);
     f.next_nonce = w.next_nonce;
     f.save(dir).map_err(|e| e.to_string())?;
-    let txid = demo::submit(rpc, &tx);
-    if txid.starts_with("submit-failed") {
-        f.next_nonce -= 1;
-        let _ = f.save(dir);
-        return Err(txid);
-    }
-    if std::env::var("HK_ATTEST_CRASH").map(|v| v == "after-submit").unwrap_or(false) {
-        eprintln!("HK_ATTEST_CRASH=after-submit: exiting after submit, before the txid is recorded");
-        std::process::exit(9);
-    }
-    Ok(txid)
+    Ok((f, tx))
 }
 
-/// Wait up to ~20 s for a receipt; `Some("ok…")` / `Some("rejected…")` / `None` (still pending).
-fn hk_wait_receipt(rpc: &str, txid: &str) -> Option<String> {
+/// Sign + submit one envelope from the issuer directory (`hk_sign`), and say what became of it
+/// (`Sent`). `HK_ATTEST_CRASH=after-submit` is a hook for tests (exit right after a submit
+/// the node took).
+fn hk_submit(dir: &Path, rpc: &str, payload: Tx) -> Sent {
+    let (mut f, tx) = match hk_sign(dir, rpc, payload) {
+        Ok(signed) => signed,
+        Err(e) => return Sent::NotTaken(e),
+    };
+    let sent = sent_as(demo::submit_answer(rpc, &tx));
+    match &sent {
+        Sent::Taken(_) => {
+            if std::env::var("HK_ATTEST_CRASH").map(|v| v == "after-submit").unwrap_or(false) {
+                eprintln!("HK_ATTEST_CRASH=after-submit: exiting after submit, before the txid is recorded");
+                std::process::exit(9);
+            }
+        }
+        // the node's own answer: the transaction is not in its pool, and the nonce goes back
+        Sent::NotTaken(_) => {
+            f.next_nonce -= 1;
+            let _ = f.save(dir);
+        }
+        // no answer: the node may hold the transaction. Nothing is written here, and the
+        // file's next nonce decides nothing: every sign takes the account's nonce as the
+        // node answers it (`hk_sign`). What keeps a second mint from that nonce is the
+        // record, which stays `submitting` with its note (`mint_in_flight`).
+        Sent::Unknown(_) => {}
+    }
+    sent
+}
+
+/// Wait up to ~20 s for a receipt of a committed block (`OnChain("ok…")` / `OnChain("rejected…")`,
+/// answered at once). When none came: the node's latest `NotProposed` answer during the wait,
+/// if it gave one (the node asked left the transaction out of a block it built — the wait
+/// still goes on to its end, because a receipt may yet come), else `Nothing` (still pending).
+fn hk_wait_receipt(rpc: &str, txid: &str) -> demo::TxAnswer {
+    let mut seen = demo::TxAnswer::Nothing;
     for _ in 0..30 {
         std::thread::sleep(Duration::from_millis(700));
-        if let Some(r) = demo::receipt(rpc, txid) {
-            return Some(r);
+        match demo::tx_answer(rpc, txid) {
+            demo::TxAnswer::Nothing => {}
+            on_chain @ demo::TxAnswer::OnChain(_) => return on_chain,
+            left_out @ demo::TxAnswer::NotProposed { .. } => seen = left_out,
         }
     }
-    None
+    seen
+}
+
+/// What one look at the transaction of a `submitted` deposit / wburn row does to the row.
+#[derive(Debug, PartialEq, Eq)]
+enum RowStep {
+    /// A receipt of a committed block: the row is written to this state (`confirmed` or
+    /// `rejected`) with the receipt as its note.
+    Write(&'static str, String),
+    /// The node asked did not propose the transaction: the row STAYS `submitted` and takes
+    /// this note (the reason and the height).
+    Note(String),
+    /// Nothing is written: the row stays `submitted` as it is.
+    Stay,
+}
+
+/// The step for a `submitted` row whose note is `note`, on one answer of the node about its
+/// transaction. A receipt of a committed block decides the row (`ok…` confirms it, any
+/// other detail writes it `rejected`). "Not
+/// proposed" decides nothing: the transaction is in no block, the answer is not final, and
+/// every later round looks again — so the row stays `submitted`, is never written
+/// `confirmed` or `rejected` from it, and nothing is submitted again because of it; its note
+/// is written once, when the row does not carry it yet (`demo::NOT_PROPOSED_WORDS`).
+fn submitted_row_step(answer: &demo::TxAnswer, note: Option<&str>) -> RowStep {
+    match answer {
+        demo::TxAnswer::OnChain(rc) if rc.starts_with("ok") => RowStep::Write("confirmed", rc.clone()),
+        demo::TxAnswer::OnChain(rc) => RowStep::Write("rejected", rc.clone()),
+        demo::TxAnswer::NotProposed { reason, height } => {
+            if note.is_some_and(|n| n.starts_with(demo::NOT_PROPOSED_WORDS)) {
+                RowStep::Stay
+            } else {
+                RowStep::Note(demo::not_proposed_text(reason, *height))
+            }
+        }
+        demo::TxAnswer::Nothing => RowStep::Stay,
+    }
+}
+
+/// Writes `step` for the row `kind`:`id` (a `Note` keeps the state `submitted`).
+fn write_row_step(ledger: &mut Ledger, kind: &str, id: &str, step: RowStep) -> Result<(), String> {
+    match step {
+        RowStep::Write(state, note) => ledger.write(kind, id, state, json!({"note": note})).map_err(|e| e.to_string()),
+        RowStep::Note(note) => {
+            eprintln!("hk-attest: {kind} {id} stays submitted — {note}");
+            ledger.write(kind, id, "submitted", json!({"note": note})).map_err(|e| e.to_string())
+        }
+        RowStep::Stay => Ok(()),
+    }
+}
+
+/// The deposit / wburn rows still `submitted` whose note says that the node asked did not
+/// propose their transaction: counted on /health from that answer until a receipt of a
+/// committed block decides the row or an operator resolves it.
+fn not_proposed_rows(ledger: &Ledger) -> usize {
+    ledger
+        .records
+        .values()
+        .filter(|r| {
+            (r.kind == "deposit" || r.kind == "wburn")
+                && r.state == "submitted"
+                && r.note.as_deref().is_some_and(|n| n.starts_with(demo::NOT_PROPOSED_WORDS))
+        })
+        .count()
+}
+
+/// The two kinds of record whose mint the issuer's one account signs.
+fn is_mint_kind(kind: &str) -> bool {
+    kind == "deposit" || kind == "wburn"
+}
+
+/// A mint the node took, or may have taken, that has no receipt of a committed block yet,
+/// if there is one: a deposit or wburn record in `submitted`, or one in `submitting` whose
+/// note says that its submit brought no answer (`NO_ANSWER_WORDS`). While there is, the
+/// issuer's account signs nothing new: the next mint would be signed at the nonce of the
+/// one in flight, and of two transactions at one nonce only one can ever be in a block. A
+/// `submitting` record without that note is none: nothing says that its transaction was
+/// signed.
+fn mint_in_flight(ledger: &Ledger) -> Option<&Record> {
+    ledger.records.values().find(|r| {
+        is_mint_kind(&r.kind)
+            && (r.state == "submitted"
+                || (r.state == "submitting" && r.note.as_deref().is_some_and(|n| n.starts_with(NO_ANSWER_WORDS))))
+    })
+}
+
+/// A mint whose submit the node answered "busy", if there is one: a deposit or wburn record
+/// back in `seen` whose note says so (`BUSY_WORDS`). Its transaction was signed and the
+/// node did not take it, so it is signed and sent again before any other mint: at the same
+/// nonce of the issuer's account the same event gives the same bytes, and nothing else is
+/// signed there. The note leaves with the record's next line that carries one.
+fn mint_to_send_again(ledger: &Ledger) -> Option<&Record> {
+    ledger.records.values().find(|r| {
+        is_mint_kind(&r.kind)
+            && r.state == "seen"
+            && r.note
+                .as_deref()
+                .and_then(|n| n.strip_prefix(SUBMIT_FAILED_WORDS))
+                .is_some_and(|why| why.starts_with(BUSY_WORDS))
+    })
+}
+
+/// How long a mint may be `submitted` without a receipt before /health lists it as stuck.
+const SUBMITTED_WITHOUT_RECEIPT_SECS: u64 = 600;
+
+/// The mints /health lists under `stuck` at the time `at` (unix seconds): the deposit / wburn
+/// records in `submitted` that carry the "not proposed" note, or whose last line is older
+/// than `SUBMITTED_WITHOUT_RECEIPT_SECS` (a record without a receipt gets no new line, so
+/// that is the time of its submit). The service decides nothing for them — it never submits
+/// one again and never rejects one; an operator looks at the chain and resolves the record.
+fn stuck_rows(ledger: &Ledger, at: u64) -> Vec<Record> {
+    ledger
+        .records
+        .values()
+        .filter(|r| is_mint_kind(&r.kind) && r.state == "submitted")
+        .filter(|r| {
+            r.note.as_deref().is_some_and(|n| n.starts_with(demo::NOT_PROPOSED_WORDS))
+                || at.saturating_sub(r.updated) > SUBMITTED_WITHOUT_RECEIPT_SECS
+        })
+        .cloned()
+        .collect()
 }
 
 fn hk_account_exists(rpc: &str, id: &H256) -> bool {
@@ -661,6 +893,8 @@ pub(crate) fn cmd_serve(cfg_path: &Path) -> eyre::Result<()> {
             h.eth_cursor = svc.ledger.eth_cursor;
             h.hk_cursor = svc.ledger.hk_cursor;
             h.counts = svc.ledger.counts();
+            h.not_proposed = not_proposed_rows(&svc.ledger);
+            h.stuck = stuck_rows(&svc.ledger, now()).iter().map(|r| serde_json::to_value(r).unwrap_or(Value::Null)).collect();
             // `submitting` = a send may or may not have left before a crash — an operator's call, never a retry
             h.needs_review = svc.ledger.in_states("deposit", &["needs_review", "rejected", "submitting"]).iter()
                 .chain(svc.ledger.in_states("wburn", &["needs_review", "rejected", "submitting"]).iter())
@@ -742,7 +976,17 @@ impl Svc {
         self.ledger
             .write(kind, &id, "seen", json!({"amount": ev.amount.to_string(), "to": hex::encode(ev.hk_account), "at": ev.block, "source_tx": ev.tx_hash}))
             .map_err(|e| e.to_string())?;
-        eprintln!("hk-attest: {kind} {id} seen at eth block {} — {} units → hk {}", ev.block, ev.amount, hex::encode(ev.hk_account));
+        // the place of the event on Ethereum (block, log index) and who sent it (the sender's
+        // address, the contract's nonce for it): what an operator looks up before resolving a record
+        eprintln!(
+            "hk-attest: {kind} {id} seen at eth block {} (log {}) — {} units from {} (contract nonce {}) → hk {}",
+            ev.block,
+            ev.log_index,
+            ev.amount,
+            ev.from.hex(),
+            ev.nonce,
+            hex::encode(ev.hk_account)
+        );
         Ok(())
     }
 
@@ -759,13 +1003,11 @@ impl Svc {
             };
             for r in self.ledger.in_states(kind, &["seen", "held_recipient", "submitted"]) {
                 if r.state == "submitted" {
-                    // a receipt we did not see before a restart / timeout
+                    // a receipt we did not see before a restart / timeout; a transaction the
+                    // node asked did not propose leaves the row `submitted` (`submitted_row_step`)
                     if let Some(txid) = &r.hk_txid {
-                        match demo::receipt(&self.cfg.hk.rpc, txid) {
-                            Some(rc) if rc.starts_with("ok") => self.ledger.write(kind, &r.id, "confirmed", json!({"note": rc})).map_err(|e| e.to_string())?,
-                            Some(rc) => self.ledger.write(kind, &r.id, "rejected", json!({"note": rc})).map_err(|e| e.to_string())?,
-                            None => {}
-                        }
+                        let step = submitted_row_step(&demo::tx_answer(&self.cfg.hk.rpc, txid), r.note.as_deref());
+                        write_row_step(&mut self.ledger, kind, &r.id, step)?;
                     }
                     continue;
                 }
@@ -790,22 +1032,40 @@ impl Svc {
                     self.ledger.write(kind, &r.id, "needs_review", json!({"note": "zero amount"})).map_err(|e| e.to_string())?;
                     continue;
                 }
+                // One flight: while an earlier mint of the issuer's account has no receipt,
+                // nothing new is signed; this record waits as it is and is looked at again.
+                if mint_in_flight(&self.ledger).is_some() {
+                    continue;
+                }
+                // A mint the node answered "busy" for goes first: until its record has moved
+                // on, no other mint is signed.
+                if mint_to_send_again(&self.ledger).is_some_and(|first| first.kind != r.kind || first.id != r.id) {
+                    continue;
+                }
                 // WRITE-AHEAD: nothing leaves this process before this line is on disk
                 self.ledger.write(kind, &r.id, "submitting", json!({"attempt": 1})).map_err(|e| e.to_string())?;
-                match hk_submit(&self.issuer_dir, &self.cfg.hk.rpc, Tx::AssetMint { asset, to, amount }) {
-                    Ok(txid) => {
-                        self.ledger.write(kind, &r.id, "submitted", json!({"hk_txid": txid})).map_err(|e| e.to_string())?;
+                let sent = hk_submit(&self.issuer_dir, &self.cfg.hk.rpc, Tx::AssetMint { asset, to, amount });
+                let (state, fields) = row_after_send(&sent);
+                self.ledger.write(kind, &r.id, state, fields).map_err(|e| e.to_string())?;
+                match sent {
+                    Sent::Taken(txid) => {
                         eprintln!("hk-attest: {kind} {} → AssetMint {amount} to {} · txid {txid}", r.id, r.to);
-                        match hk_wait_receipt(&self.cfg.hk.rpc, &txid) {
-                            Some(rc) if rc.starts_with("ok") => self.ledger.write(kind, &r.id, "confirmed", json!({"note": rc})).map_err(|e| e.to_string())?,
-                            Some(rc) => self.ledger.write(kind, &r.id, "rejected", json!({"note": rc})).map_err(|e| e.to_string())?,
-                            None => {} // stays submitted; re-checked next loop
-                        }
+                        // a receipt decides the row; anything else leaves it `submitted`, and
+                        // the next loop looks again (`submitted_row_step`)
+                        let answer = hk_wait_receipt(&self.cfg.hk.rpc, &txid);
+                        let note = self.ledger.get(kind, &r.id).and_then(|row| row.note.clone());
+                        write_row_step(&mut self.ledger, kind, &r.id, submitted_row_step(&answer, note.as_deref()))?;
                     }
-                    Err(e) => {
-                        // never entered the mempool (the nonce was rolled back) — safe to retry later
-                        self.ledger.write(kind, &r.id, "seen", json!({"note": format!("submit failed: {e}")})).map_err(|e| e.to_string())?;
-                        return Err(format!("{kind} {}: {e}", r.id));
+                    // not in the node's pool (the nonce was set back) — submitted again later
+                    Sent::NotTaken(e) => return Err(format!("{kind} {}: {e}", r.id)),
+                    // the node may hold the mint: the record stays `submitting` (an operator's
+                    // call), and no loop signs this event again
+                    Sent::Unknown(what) => {
+                        let what: String = what.chars().take(300).collect();
+                        return Err(format!(
+                            "{kind} {}: {NO_ANSWER_WORDS} — the record stays submitting and is not submitted again until an operator resolves it: {what}",
+                            r.id
+                        ));
                     }
                 }
             }
@@ -1190,7 +1450,15 @@ fn cosign_one(cfg: &CosignCfg, signer: &Signer, vault_domain: &[u8; 32], wrapped
 // operator tools
 // ---------------------------------------------------------------------------------------------
 
+/// What `attest-ledger … resolve` prints after its line is written: the service keeps the
+/// records it read at its start, so a resolve counts for it from its next start on.
+const RESOLVE_NEEDS_A_START: &str = "a running attest-serve does not read this line: it reads the ledger at its start — \
+     start the service again, and the resolved record counts from then on";
+
 /// `attest-ledger <LEDGER> list [STATE]` · `attest-ledger <LEDGER> resolve <KIND> <ID> <STATE> [--hk-txid X] [--eth-tx X] [--note …]`
+///
+/// `resolve` appends one line to the ledger file. A running service does not read it
+/// (`RESOLVE_NEEDS_A_START`).
 pub(crate) fn cmd_ledger(args: &[String]) -> eyre::Result<()> {
     let usage = "usage: hk-node attest-ledger <LEDGER.jsonl> list [STATE] | resolve <KIND> <ID> <confirmed|seen|needs_review> [--hk-txid X] [--eth-tx X] [--note TEXT]";
     let path = PathBuf::from(args.first().ok_or_else(|| eyre::eyre!(usage))?);
@@ -1227,6 +1495,7 @@ pub(crate) fn cmd_ledger(args: &[String]) -> eyre::Result<()> {
             }
             l.write(kind, id, state, Value::Object(fields))?;
             println!("{kind}:{id} → {state}");
+            println!("{RESOLVE_NEEDS_A_START}");
             Ok(())
         }
         _ => Err(eyre::eyre!(usage)),
@@ -1357,5 +1626,436 @@ from_block = 10
         assert_eq!((got.clone(), calls), (other, 1));
         assert_eq!(supply_minus_burned(&got), None);
         assert_eq!(supply_minus_burned(&busy), None, "the reader alone cannot tell busy from missing");
+    }
+}
+
+#[cfg(test)]
+mod not_proposed_tests {
+    use super::*;
+    use crate::demo::{TxAnswer, NOT_PROPOSED_WORDS};
+
+    fn left_out(height: u64) -> TxAnswer {
+        TxAnswer::NotProposed { reason: "fee: insufficient balance".to_string(), height }
+    }
+
+    /// A receipt of a committed block decides a `submitted` row; "not proposed" and no answer
+    /// decide nothing; the note for "not proposed" is asked for once.
+    #[test]
+    fn only_a_receipt_of_a_committed_block_decides_a_submitted_row() {
+        assert_eq!(
+            submitted_row_step(&TxAnswer::OnChain("ok".to_string()), None),
+            RowStep::Write("confirmed", "ok".to_string())
+        );
+        assert_eq!(
+            submitted_row_step(&TxAnswer::OnChain("rejected: not the issuer".to_string()), None),
+            RowStep::Write("rejected", "rejected: not the issuer".to_string())
+        );
+        assert_eq!(submitted_row_step(&TxAnswer::Nothing, None), RowStep::Stay);
+        assert_eq!(submitted_row_step(&TxAnswer::Nothing, Some("submit failed: earlier")), RowStep::Stay);
+        // "not proposed": a note with the reason and the height, whatever older note the row has
+        for older in [None, Some("hk account does not exist yet — retrying")] {
+            match submitted_row_step(&left_out(9), older) {
+                RowStep::Note(note) => {
+                    assert!(note.starts_with(NOT_PROPOSED_WORDS), "{note}");
+                    assert!(note.contains("fee: insufficient balance") && note.contains("height 9"), "{note}");
+                    assert!(note.contains("not final") && !note.contains("rejected"), "{note}");
+                    // the row that carries the note is not written again, at any later height
+                    assert_eq!(submitted_row_step(&left_out(9), Some(note.as_str())), RowStep::Stay);
+                    assert_eq!(submitted_row_step(&left_out(31), Some(note.as_str())), RowStep::Stay);
+                    // and a receipt still decides it
+                    assert_eq!(
+                        submitted_row_step(&TxAnswer::OnChain("ok".to_string()), Some(note.as_str())),
+                        RowStep::Write("confirmed", "ok".to_string())
+                    );
+                }
+                other => panic!("expected a note, got {other:?}"),
+            }
+        }
+    }
+
+    /// Through the ledger: a row whose transaction the node did not propose stays
+    /// `submitted` with its txid, gets its note in one line however many rounds look at it,
+    /// is counted for /health (also after the ledger is read again from disk), is never
+    /// taken up for a new submit, and leaves the count when a receipt decides it.
+    #[test]
+    fn a_row_the_node_did_not_propose_stays_submitted_is_noted_once_and_is_counted() {
+        let dir = std::env::temp_dir().join(format!("hk-attest-not-proposed-{}-{}", std::process::id(), now()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("ledger.jsonl");
+        let lines = |p: &Path| std::fs::read_to_string(p).unwrap().lines().count();
+        {
+            let mut l = Ledger::open(&p, 100, 5).unwrap();
+            for id in ["aa", "bb"] {
+                l.write("deposit", id, "seen", json!({"amount": "20000000", "to": "11", "at": 120, "source_tx": "0xdead"})).unwrap();
+                l.write("deposit", id, "submitting", json!({"attempt": 1})).unwrap();
+                l.write("deposit", id, "submitted", json!({"hk_txid": format!("tx-{id}")})).unwrap();
+            }
+            assert_eq!(not_proposed_rows(&l), 0);
+            let before = lines(&p);
+            // three rounds answer "not proposed" for aa (the last at another height); bb has no answer
+            for height in [9, 9, 31] {
+                for id in ["aa", "bb"] {
+                    let row = l.get("deposit", id).unwrap().clone();
+                    let answer = if id == "aa" { left_out(height) } else { TxAnswer::Nothing };
+                    write_row_step(&mut l, "deposit", id, submitted_row_step(&answer, row.note.as_deref())).unwrap();
+                }
+            }
+            assert_eq!(lines(&p), before + 1, "one note line for the three rounds");
+            let aa = l.get("deposit", "aa").unwrap();
+            assert_eq!(aa.state, "submitted");
+            assert_eq!(aa.hk_txid.as_deref(), Some("tx-aa"));
+            assert_eq!(aa.attempts, 1);
+            let note = aa.note.clone().unwrap();
+            assert!(note.starts_with(NOT_PROPOSED_WORDS) && note.contains("height 9"), "{note}");
+            assert_eq!(l.get("deposit", "bb").unwrap().note, None);
+            assert_eq!(not_proposed_rows(&l), 1);
+            // still looked at every round, never taken up for a new submit, never in review
+            assert_eq!(l.in_states("deposit", &["submitted"]).len(), 2);
+            assert_eq!(l.in_states("deposit", &["seen", "held_recipient"]).len(), 0);
+            assert_eq!(l.in_states("deposit", &["needs_review", "rejected", "submitting", "confirmed"]).len(), 0);
+        }
+        // read again from disk: the same row, the same count
+        let mut l = Ledger::open(&p, 100, 5).unwrap();
+        assert_eq!(l.get("deposit", "aa").unwrap().state, "submitted");
+        assert_eq!(not_proposed_rows(&l), 1);
+        // a receipt of a committed block decides the row, and the count follows
+        let note = l.get("deposit", "aa").unwrap().note.clone();
+        let step = submitted_row_step(&TxAnswer::OnChain("ok".to_string()), note.as_deref());
+        write_row_step(&mut l, "deposit", "aa", step).unwrap();
+        assert_eq!(l.get("deposit", "aa").unwrap().state, "confirmed");
+        assert_eq!(not_proposed_rows(&l), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// /health carries the count of such rows, lists the stuck ones, and is `ok` only while
+    /// none is listed.
+    #[test]
+    fn health_reports_the_count_of_rows_the_node_did_not_propose_and_is_not_ok_over_a_stuck_row() {
+        let clear = Health { reconciled_ok: true, ..Default::default() };
+        let v = health_json(&clear);
+        assert_eq!(v["not_proposed"], json!(0));
+        assert_eq!(v["stuck"], json!([]));
+        assert_eq!(v["ok"], json!(true));
+        let h = Health { not_proposed: 1, stuck: vec![json!({"kind": "deposit", "id": "aa"})], reconciled_ok: true, ..Default::default() };
+        let v = health_json(&h);
+        assert_eq!(v["not_proposed"], json!(1));
+        assert_eq!(v["stuck"], json!([{"kind": "deposit", "id": "aa"}]));
+        assert_eq!(v["ok"], json!(false));
+    }
+}
+
+#[cfg(test)]
+mod one_flight_tests {
+    use super::*;
+    use crate::demo::tx_answer_tests::canned_node;
+    use crate::demo::{SubmitAnswer, TxAnswer};
+
+    fn temp_ledger(tag: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("hk-attest-{tag}-{}-{}", std::process::id(), now()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ledger = dir.join("ledger.jsonl");
+        (dir, ledger)
+    }
+
+    /// A record as the scan writes it: seen at Ethereum block 120, for an account id that parses.
+    fn seen(l: &mut Ledger, kind: &str, id: &str) {
+        l.write(kind, id, "seen", json!({"amount": "20000000", "to": "11".repeat(32), "at": 120, "source_tx": "0xdead"})).unwrap();
+    }
+
+    /// A record whose mint the node took: `submitted` with a txid.
+    fn submitted(l: &mut Ledger, kind: &str, id: &str) {
+        seen(l, kind, id);
+        l.write(kind, id, "submitting", json!({"attempt": 1})).unwrap();
+        l.write(kind, id, "submitted", json!({"hk_txid": format!("tx-{id}")})).unwrap();
+    }
+
+    /// Only the node's own "not accepted" makes a submit one that may be repeated; a submit
+    /// without an answer is unknown.
+    #[test]
+    fn a_submit_without_an_answer_is_unknown_and_only_the_nodes_refusal_is_not_taken() {
+        assert_eq!(sent_as(SubmitAnswer::Accepted("ab12".to_string())), Sent::Taken("ab12".to_string()));
+        assert_eq!(
+            sent_as(SubmitAnswer::Refused("mempool full".to_string())),
+            Sent::NotTaken("the node did not accept the transaction: mempool full".to_string())
+        );
+        assert_eq!(sent_as(SubmitAnswer::Unknown("timed out".to_string())), Sent::Unknown("timed out".to_string()));
+    }
+
+    /// Through the ledger: after a submit without an answer the record stays `submitting`
+    /// with a note, is listed for an operator, and no loop takes it up for a new submit —
+    /// also after the ledger is read again from disk; a submit the node refused goes back to
+    /// `seen`; a submit the node took is `submitted` with its txid.
+    #[test]
+    fn a_mint_whose_submit_got_no_answer_stays_submitting_and_is_not_submitted_again() {
+        let (dir, p) = temp_ledger("no-answer");
+        {
+            let mut l = Ledger::open(&p, 100, 5).unwrap();
+            for id in ["aa", "bb", "cc"] {
+                seen(&mut l, "deposit", id);
+                l.write("deposit", id, "submitting", json!({"attempt": 1})).unwrap();
+            }
+            let (state, fields) = row_after_send(&Sent::Unknown("http://127.0.0.1:26000: timed out".to_string()));
+            l.write("deposit", "aa", state, fields).unwrap();
+            let (state, fields) = row_after_send(&Sent::NotTaken("the node did not accept the transaction: mempool full".to_string()));
+            l.write("deposit", "bb", state, fields).unwrap();
+            let (state, fields) = row_after_send(&Sent::Taken("ab12".to_string()));
+            l.write("deposit", "cc", state, fields).unwrap();
+            let aa = l.get("deposit", "aa").unwrap();
+            assert_eq!(aa.state, "submitting");
+            assert_eq!(aa.attempts, 1);
+            let note = aa.note.clone().unwrap();
+            assert!(note.starts_with(NO_ANSWER_WORDS) && note.contains("timed out"), "{note}");
+            assert_eq!(l.get("deposit", "bb").unwrap().state, "seen");
+            let cc = l.get("deposit", "cc").unwrap();
+            assert_eq!((cc.state.as_str(), cc.hk_txid.as_deref()), ("submitted", Some("ab12")));
+        }
+        let l = Ledger::open(&p, 100, 5).unwrap();
+        // what a loop takes up: bb (again) and cc (its receipt) — never aa
+        let taken_up: Vec<String> = l.in_states("deposit", &["seen", "held_recipient", "submitted"]).into_iter().map(|r| r.id).collect();
+        assert_eq!(taken_up, vec!["bb".to_string(), "cc".to_string()]);
+        // aa waits for an operator
+        let review: Vec<String> = l.in_states("deposit", &["needs_review", "rejected", "submitting"]).into_iter().map(|r| r.id).collect();
+        assert_eq!(review, vec!["aa".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A mint is stuck when it carries the "not proposed" note, or when it has been
+    /// `submitted` without a receipt for more than ten minutes; a younger one, and a record
+    /// in any other state, is not.
+    #[test]
+    fn a_mint_submitted_without_a_receipt_for_ten_minutes_or_not_proposed_is_stuck() {
+        let (dir, p) = temp_ledger("stuck");
+        let mut l = Ledger::open(&p, 100, 5).unwrap();
+        submitted(&mut l, "deposit", "aa");
+        submitted(&mut l, "wburn", "bb");
+        seen(&mut l, "deposit", "cc");
+        submitted(&mut l, "deposit", "dd");
+        l.write("deposit", "dd", "confirmed", json!({"note": "ok"})).unwrap();
+        let left_out = TxAnswer::NotProposed { reason: "fee: insufficient balance".to_string(), height: 9 };
+        write_row_step(&mut l, "wburn", "bb", submitted_row_step(&left_out, None)).unwrap();
+        let ids = |rows: Vec<Record>| rows.into_iter().map(|r| format!("{}:{}", r.kind, r.id)).collect::<Vec<_>>();
+        let submitted_at = l.get("deposit", "aa").unwrap().updated;
+        assert_eq!(ids(stuck_rows(&l, submitted_at)), vec!["wburn:bb".to_string()]);
+        assert_eq!(ids(stuck_rows(&l, submitted_at + SUBMITTED_WITHOUT_RECEIPT_SECS)), vec!["wburn:bb".to_string()]);
+        assert_eq!(
+            ids(stuck_rows(&l, submitted_at + SUBMITTED_WITHOUT_RECEIPT_SECS + 1)),
+            vec!["deposit:aa".to_string(), "wburn:bb".to_string()]
+        );
+        // a receipt ends it
+        write_row_step(&mut l, "deposit", "aa", submitted_row_step(&TxAnswer::OnChain("ok".to_string()), None)).unwrap();
+        assert_eq!(ids(stuck_rows(&l, submitted_at + 10 * SUBMITTED_WITHOUT_RECEIPT_SECS)), vec!["wburn:bb".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A deposit or wburn record in `submitted` is the one flight, whatever its age and its
+    /// note; a record left in `submitting` without a note, one in any other state, and a
+    /// burn towards Ethereum, is none.
+    #[test]
+    fn a_submitted_mint_without_a_receipt_is_the_one_flight() {
+        let (dir, p) = temp_ledger("flight");
+        let mut l = Ledger::open(&p, 100, 5).unwrap();
+        seen(&mut l, "deposit", "aa");
+        l.write("deposit", "bb", "submitting", json!({"attempt": 1})).unwrap();
+        l.write("burn", "cc", "submitted", json!({"eth_tx": "0xbeef"})).unwrap();
+        assert!(mint_in_flight(&l).is_none());
+        submitted(&mut l, "wburn", "dd");
+        assert_eq!(mint_in_flight(&l).map(|r| r.id.as_str()), Some("dd"));
+        l.write("wburn", "dd", "confirmed", json!({"note": "ok"})).unwrap();
+        assert!(mint_in_flight(&l).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Through `process_eth_events`, against a node of this test: while one mint is
+    /// `submitted` without a receipt, a second event that is ready is not signed and not
+    /// written — its record stays `seen` with no attempt; once the first has its receipt,
+    /// the same loop takes the second up.
+    #[test]
+    fn nothing_new_is_signed_while_a_submitted_mint_has_no_receipt() {
+        let (dir, p) = temp_ledger("one-flight");
+        let node = canned_node(vec![
+            // the first loop: no receipt for aa's mint yet; bb's account exists
+            json!({"result": {"found": false}}),
+            json!({"result": {"found": true, "nonce": 3}}),
+            // the second loop: bb's account exists
+            json!({"result": {"found": true, "nonce": 3}}),
+        ]);
+        let cfg: Cfg = toml::from_str(&format!(
+            "[hk]\nrpc = \"{node}\"\nissuer_dir = \"unused\"\nusdc_asset = \"00\"\n[eth]\nchain_id = 1\nvault = \"0x00000000000000000000000000000000000000cc\"\nfrom_block = 10\n"
+        ))
+        .unwrap();
+        let mut ledger = Ledger::open(&p, 100, 5).unwrap();
+        submitted(&mut ledger, "deposit", "aa");
+        seen(&mut ledger, "deposit", "bb");
+        let mut svc = Svc {
+            cfg,
+            eth: EthClient::new("http://127.0.0.1:9", 1),
+            signer: Signer::from_hex("0x0000000000000000000000000000000000000000000000000000000000000002").unwrap(),
+            vault: Address([0u8; 20]),
+            wrapped: None,
+            vault_domain: [0u8; 32],
+            wrapped_domain: None,
+            usdc: H256([1u8; 32]),
+            hkt: None,
+            // no account file here: a mint that is taken up ends before anything is sent
+            issuer_dir: dir.join("no-issuer"),
+            issuer_id: H256([2u8; 32]),
+            fee_asset: H256([9u8; 32]),
+            ledger,
+            health: Arc::new(Mutex::new(Health { eth_safe: 200, ..Default::default() })),
+        };
+        assert_eq!(svc.process_eth_events(), Ok(()));
+        let bb = svc.ledger.get("deposit", "bb").unwrap();
+        assert_eq!((bb.state.as_str(), bb.attempts, bb.note.as_deref()), ("seen", 0, None));
+        assert_eq!(svc.ledger.get("deposit", "aa").unwrap().state, "submitted");
+        // aa's mint is in a block: the flight is over, and bb is taken up (and ends at the
+        // missing account file, before anything is signed or sent)
+        svc.ledger.write("deposit", "aa", "confirmed", json!({"note": "ok"})).unwrap();
+        assert!(svc.process_eth_events().is_err());
+        let bb = svc.ledger.get("deposit", "bb").unwrap();
+        assert_eq!((bb.state.as_str(), bb.attempts), ("seen", 1));
+        assert!(bb.note.as_deref().is_some_and(|n| n.starts_with("submit failed")), "{:?}", bb.note);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A service over `ledger` whose node is `node`, for `process_eth_events` alone: no
+    /// account file stands in its issuer directory, so a mint that is taken up ends before
+    /// anything is signed or sent.
+    fn service_over(node: &str, dir: &Path, ledger: Ledger) -> Svc {
+        let cfg: Cfg = toml::from_str(&format!(
+            "[hk]\nrpc = \"{node}\"\nissuer_dir = \"unused\"\nusdc_asset = \"00\"\n[eth]\nchain_id = 1\nvault = \"0x00000000000000000000000000000000000000cc\"\nfrom_block = 10\n"
+        ))
+        .unwrap();
+        Svc {
+            cfg,
+            eth: EthClient::new("http://127.0.0.1:9", 1),
+            signer: Signer::from_hex("0x0000000000000000000000000000000000000000000000000000000000000002").unwrap(),
+            vault: Address([0u8; 20]),
+            wrapped: None,
+            vault_domain: [0u8; 32],
+            wrapped_domain: None,
+            usdc: H256([1u8; 32]),
+            hkt: None,
+            issuer_dir: dir.join("no-issuer"),
+            issuer_id: H256([2u8; 32]),
+            fee_asset: H256([9u8; 32]),
+            ledger,
+            health: Arc::new(Mutex::new(Health { eth_safe: 200, ..Default::default() })),
+        }
+    }
+
+    /// The answer of a node whose connection table is full, as a submit reads it.
+    fn busy_answer() -> SubmitAnswer {
+        SubmitAnswer::Unknown(json!({"error": "rpc busy — try again"}).to_string())
+    }
+
+    /// A record in `submitting` whose note says that its submit brought no answer is a
+    /// flight until an operator resolves it; a `submitting` record without that note is none.
+    #[test]
+    fn a_mint_whose_submit_got_no_answer_is_a_flight_and_a_submitting_record_without_that_note_is_none() {
+        let (dir, p) = temp_ledger("no-answer-flight");
+        let mut l = Ledger::open(&p, 100, 5).unwrap();
+        seen(&mut l, "deposit", "aa");
+        l.write("deposit", "aa", "submitting", json!({"attempt": 1})).unwrap();
+        assert!(mint_in_flight(&l).is_none(), "a record left in submitting by a stop of the process");
+        let (state, fields) = row_after_send(&Sent::Unknown("http://127.0.0.1:26000: timed out".to_string()));
+        l.write("deposit", "aa", state, fields).unwrap();
+        assert_eq!(mint_in_flight(&l).map(|r| r.id.as_str()), Some("aa"));
+        l.write("deposit", "aa", "confirmed", json!({"note": "resolved by operator"})).unwrap();
+        assert!(mint_in_flight(&l).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Through `process_eth_events`, against a node of this test: after a submit without an
+    /// answer the next event that is ready is not signed and not written — its record stays
+    /// `seen` with no attempt; once an operator has resolved the first record, the same loop
+    /// takes the second up.
+    #[test]
+    fn after_a_submit_without_an_answer_the_next_ready_event_is_not_signed() {
+        let (dir, p) = temp_ledger("no-answer-next");
+        let node = canned_node(vec![
+            // the first loop: bb's account exists
+            json!({"result": {"found": true, "nonce": 3}}),
+            // the second loop: bb's account exists
+            json!({"result": {"found": true, "nonce": 3}}),
+        ]);
+        let mut ledger = Ledger::open(&p, 100, 5).unwrap();
+        seen(&mut ledger, "deposit", "aa");
+        ledger.write("deposit", "aa", "submitting", json!({"attempt": 1})).unwrap();
+        let (state, fields) = row_after_send(&Sent::Unknown("http://127.0.0.1:26000: timed out".to_string()));
+        ledger.write("deposit", "aa", state, fields).unwrap();
+        seen(&mut ledger, "deposit", "bb");
+        let mut svc = service_over(&node, &dir, ledger);
+        assert_eq!(svc.process_eth_events(), Ok(()));
+        let bb = svc.ledger.get("deposit", "bb").unwrap();
+        assert_eq!((bb.state.as_str(), bb.attempts, bb.note.as_deref()), ("seen", 0, None));
+        assert_eq!(svc.ledger.get("deposit", "aa").unwrap().state, "submitting");
+        // an operator has looked at the chain and resolved aa: bb is taken up (and ends at
+        // the missing account file, before anything is signed or sent)
+        svc.ledger.write("deposit", "aa", "confirmed", json!({"note": "resolved by operator"})).unwrap();
+        assert!(svc.process_eth_events().is_err());
+        let bb = svc.ledger.get("deposit", "bb").unwrap();
+        assert_eq!((bb.state.as_str(), bb.attempts), ("seen", 1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The node's answer that it is busy is a submit the node did not take, in both of its
+    /// forms; the record goes back to `seen` and is the mint to send again, until a later
+    /// line of the record carries another note. Any other error body stays unknown.
+    #[test]
+    fn a_submit_the_node_answered_busy_is_not_taken_and_its_mint_is_the_one_to_send_again() {
+        let slot = SubmitAnswer::Unknown(json!({"error": "busy: 2 block reads already in flight — retry in a moment"}).to_string());
+        for answer in [busy_answer(), slot] {
+            match sent_as(answer) {
+                Sent::NotTaken(why) => assert!(why.starts_with(BUSY_WORDS), "{why}"),
+                other => panic!("expected a submit the node did not take, got {other:?}"),
+            }
+        }
+        let other = json!({"error": "bad tx: missing field `sig`"}).to_string();
+        assert_eq!(sent_as(SubmitAnswer::Unknown(other.clone())), Sent::Unknown(other));
+        let (dir, p) = temp_ledger("busy");
+        let mut l = Ledger::open(&p, 100, 5).unwrap();
+        seen(&mut l, "deposit", "aa");
+        seen(&mut l, "wburn", "bb");
+        l.write("wburn", "bb", "submitting", json!({"attempt": 1})).unwrap();
+        assert!(mint_to_send_again(&l).is_none());
+        let (state, fields) = row_after_send(&sent_as(busy_answer()));
+        l.write("wburn", "bb", state, fields).unwrap();
+        assert_eq!(l.get("wburn", "bb").unwrap().state, "seen");
+        assert_eq!(mint_to_send_again(&l).map(|r| r.id.as_str()), Some("bb"));
+        assert!(mint_in_flight(&l).is_none());
+        // a submit the node refused for another reason holds nothing back
+        l.write("wburn", "bb", "submitting", json!({"attempt": 1})).unwrap();
+        let (state, fields) = row_after_send(&sent_as(SubmitAnswer::Refused("mempool full".to_string())));
+        l.write("wburn", "bb", state, fields).unwrap();
+        assert_eq!(l.get("wburn", "bb").unwrap().state, "seen");
+        assert!(mint_to_send_again(&l).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Through `process_eth_events`: while a mint the node answered "busy" for waits to be
+    /// sent again, an event that stands before it in the ledger is not signed and not
+    /// written; the waiting mint itself is taken up.
+    #[test]
+    fn nothing_else_is_signed_before_a_mint_the_node_answered_busy_for() {
+        let (dir, p) = temp_ledger("busy-first");
+        let node = canned_node(vec![
+            // aa's account exists; bb's account exists
+            json!({"result": {"found": true, "nonce": 3}}),
+            json!({"result": {"found": true, "nonce": 3}}),
+        ]);
+        let mut ledger = Ledger::open(&p, 100, 5).unwrap();
+        seen(&mut ledger, "deposit", "aa");
+        seen(&mut ledger, "deposit", "bb");
+        ledger.write("deposit", "bb", "submitting", json!({"attempt": 1})).unwrap();
+        let (state, fields) = row_after_send(&sent_as(busy_answer()));
+        ledger.write("deposit", "bb", state, fields).unwrap();
+        let mut svc = service_over(&node, &dir, ledger);
+        // bb is taken up (and ends at the missing account file, before anything is signed
+        // or sent); aa, which stands before it, is not
+        assert!(svc.process_eth_events().is_err());
+        let aa = svc.ledger.get("deposit", "aa").unwrap();
+        assert_eq!((aa.state.as_str(), aa.attempts, aa.note.as_deref()), ("seen", 0, None));
+        assert_eq!(svc.ledger.get("deposit", "bb").unwrap().attempts, 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

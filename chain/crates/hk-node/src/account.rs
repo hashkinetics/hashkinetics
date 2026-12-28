@@ -164,20 +164,57 @@ fn sign_submit(dir: &Path, rpc: &str, payload: Tx) -> eyre::Result<()> {
         return Err(eyre::eyre!("submit failed (nonce rolled back): {txid}"));
     }
     println!("  txid {txid}");
+    // The node's latest "not proposed" answer (`demo::TxAnswer`): said once when it first
+    // appears; the wait goes on to its deadline, because a receipt of a committed block may
+    // still come; nothing is rolled back for it.
+    let mut left_out: Option<(String, u64)> = None;
+    let mut said = false;
     for _ in 0..30 {
         std::thread::sleep(std::time::Duration::from_millis(700));
-        if let Some(r) = demo::receipt(rpc, &txid) {
-            println!("  receipt: {r}");
-            if r.starts_with("rejected") {
-                f.next_nonce -= 1;
-                f.save(dir)?;
-                return Err(eyre::eyre!("chain refused the tx (nonce rolled back)"));
+        match demo::tx_answer(rpc, &txid) {
+            demo::TxAnswer::OnChain(r) => {
+                println!("  receipt: {r}");
+                if r.starts_with("rejected") {
+                    f.next_nonce -= 1;
+                    f.save(dir)?;
+                    return Err(eyre::eyre!("chain refused the tx (nonce rolled back)"));
+                }
+                return Ok(());
             }
-            return Ok(());
+            demo::TxAnswer::NotProposed { reason, height } => {
+                if !said {
+                    said = true;
+                    println!("  {}", demo::not_proposed_text(&reason, height));
+                    println!("  (still waiting: a receipt of a committed block may yet come)");
+                }
+                left_out = Some((reason, height));
+            }
+            demo::TxAnswer::Nothing => {}
         }
     }
-    println!("  (no receipt after ~20s — check the explorer; nonce stays advanced)");
-    Ok(())
+    match end_without_receipt(left_out.as_ref().map(|(reason, height)| (reason.as_str(), *height))) {
+        Ok(note) => {
+            println!("  {note}");
+            Ok(())
+        }
+        Err(e) => Err(eyre::eyre!("{e}")),
+    }
+}
+
+/// How `sign_submit` ends when its wait passes the deadline with no receipt of a committed
+/// block. `left_out` is the node's latest "not proposed" answer during the wait (reason,
+/// height), if it gave one: the send then ends with an error that carries the reason — the transaction is
+/// in no block, the answer is not final, and nothing is computed from the file's own count
+/// (the next send reads the account's nonce from the node before it signs). With nothing
+/// answered at all it ends as a pending send, with the note to print.
+fn end_without_receipt(left_out: Option<(&str, u64)>) -> Result<&'static str, String> {
+    match left_out {
+        Some((reason, height)) => Err(format!(
+            "{} — no receipt of a committed block after ~20s; the next send starts from the chain's nonce",
+            demo::not_proposed_text(reason, height)
+        )),
+        None => Ok("(no receipt after ~20s — check the explorer; nonce stays advanced)"),
+    }
 }
 
 /// HR-9 (v0.19.12): the recipient pre-flight every CLI credit runs before it builds the tx.
@@ -691,5 +728,28 @@ mod hr4_tests {
         .unwrap_err();
         assert_eq!(n, ASSET_LIST_MAX_PAGES);
         assert!(e.contains("did not end within 100 pages"), "{e}");
+    }
+}
+
+#[cfg(test)]
+mod not_proposed_tests {
+    use super::end_without_receipt;
+    use crate::demo::NOT_PROPOSED_WORDS;
+
+    /// A send whose wait ends on the node's "not proposed" ends with an error that carries
+    /// the reason and the height, says that the answer is not final and that the next send
+    /// starts from the chain's nonce, and never reads as a receipt; a send with no answer at
+    /// all ends as a pending one, with the note it always printed.
+    #[test]
+    fn a_send_left_out_by_the_node_ends_with_the_reason_and_a_pending_one_does_not() {
+        let e = end_without_receipt(Some(("insufficient balance", 41))).unwrap_err();
+        assert!(e.starts_with(NOT_PROPOSED_WORDS), "{e}");
+        assert!(e.contains("insufficient balance") && e.contains("height 41"), "{e}");
+        assert!(e.contains("not final") && e.contains("the chain's nonce"), "{e}");
+        assert!(!e.contains("rejected") && !e.contains("rolled back"), "{e}");
+        assert_eq!(
+            end_without_receipt(None),
+            Ok("(no receipt after ~20s — check the explorer; nonce stays advanced)")
+        );
     }
 }

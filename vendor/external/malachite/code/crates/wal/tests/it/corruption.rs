@@ -213,10 +213,10 @@ fn multiple_corruptions() -> io::Result<()> {
 }
 
 #[test]
-fn zero_length_entries() -> io::Result<()> {
+fn an_entry_without_data_ends_the_entries_at_the_next_open() -> io::Result<()> {
     let path = testwal!();
 
-    // Create WAL with zero-length entry
+    // An entry without data, and an entry with data behind it
     {
         let mut wal = Log::open(&path)?;
         wal.append(b"")?;
@@ -224,14 +224,28 @@ fn zero_length_entries() -> io::Result<()> {
         wal.flush()?;
     }
 
-    // Verify reading
+    // The next open ends the entries at the entry without data: it holds no entry, and it
+    // says how many bytes it cut (two entry headers of 13 bytes and 12 bytes of data)
     {
         let mut wal = Log::open(&path)?;
         let entries: Vec<_> = wal.iter()?.collect::<Result<Vec<_>, _>>()?;
 
-        assert_eq!(entries.len(), 2);
-        assert_eq!(&entries[0], b"");
-        assert_eq!(&entries[1], b"normal entry");
+        assert!(entries.is_empty());
+        assert_eq!(wal.bytes_cut_at_open(), 38);
+
+        // The log takes entries again
+        wal.append(b"normal entry")?;
+        wal.flush()?;
+    }
+
+    // The entry written after the cut is read back, and nothing is cut a second time
+    {
+        let mut wal = Log::open(&path)?;
+        let entries: Vec<_> = wal.iter()?.collect::<Result<Vec<_>, _>>()?;
+
+        assert_eq!(entries.len(), 1);
+        assert_eq!(&entries[0], b"normal entry");
+        assert_eq!(wal.bytes_cut_at_open(), 0);
     }
 
     Ok(())

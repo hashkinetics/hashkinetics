@@ -22,6 +22,9 @@ pub struct Action<T, U, V> {
     done_on: HashSet<T>,
     concurrent_factor: usize,
     in_progress: HashMap<U, V>,
+    /// Number of values that were queued with a delay.
+    #[cfg(test)]
+    delayed: usize,
 }
 
 impl<T, U, V> Action<T, U, V>
@@ -39,6 +42,8 @@ where
             done_on: HashSet::new(),
             concurrent_factor,
             in_progress: HashMap::new(),
+            #[cfg(test)]
+            delayed: 0,
         }
     }
 
@@ -49,6 +54,11 @@ where
                 error!("Failed to send value to queue: {:?}", e);
             });
             return;
+        }
+
+        #[cfg(test)]
+        {
+            self.delayed += 1;
         }
 
         let tx_queue = self.tx_queue.clone();
@@ -98,6 +108,10 @@ where
         self.in_progress.contains_key(key)
     }
 
+    pub(crate) fn get_in_progress(&self, key: &U) -> Option<&V> {
+        self.in_progress.get(key)
+    }
+
     pub(crate) fn get_in_progress_mut(&mut self, key: &U) -> Option<&mut V> {
         self.in_progress.get_mut(key)
     }
@@ -108,6 +122,24 @@ where
 
     pub(crate) fn is_idle(&self) -> (bool, usize) {
         (self.in_progress.is_empty(), self.in_progress.len())
+    }
+
+    /// Number of keys the action is marked as done on.
+    #[cfg(test)]
+    pub(crate) fn done_on_len(&self) -> usize {
+        self.done_on.len()
+    }
+
+    /// Number of values that were queued with a delay.
+    #[cfg(test)]
+    pub(crate) fn delayed_len(&self) -> usize {
+        self.delayed
+    }
+
+    /// The next value of the queue, if one is ready now.
+    #[cfg(test)]
+    pub(crate) fn try_recv(&mut self) -> Option<V> {
+        self.rx_queue.try_recv().ok()
     }
 }
 

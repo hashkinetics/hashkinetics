@@ -28,9 +28,16 @@
 //! upgraded seat's v2 certificate would be refused by that un-upgraded verifier, which then
 //! verifies the rotated seat's votes against a stale key and islands — so the height is
 //! named only once the roll call shows every seat on the release (`genesis.rs`).
+//!
+//! Two ways to issue stand side by side, and one way to verify. `issue` / `issue_for` sign
+//! deterministically: equal fields give equal certificate bytes. `issue_hedged` /
+//! `issue_hedged_for` sign with fresh randomness: equal fields give different signatures, so
+//! a node that issues for its own seat can keep a record of exactly the certificate it made.
+//! `digest` names one certificate by every field and its signature, under a tag of its own.
 
 use serde::{Deserialize, Serialize};
 
+use hk_crypto::hash::shake256_32;
 use hk_crypto::slhdsa_adapter::{root_verify, RootSecret, ROOT_PK_LEN, ROOT_SIG_LEN};
 
 use crate::hashsig_scheme::HkPub;
@@ -46,8 +53,14 @@ pub const DOM_ROTATION_V1: &str = "hk/v1/rotation-cert";
 /// that may share a root in future (rehearsals, a mainnet ceremony that re-uses a seat).
 pub const DOM_ROTATION_V2: &str = "hk/v2/rotation-cert";
 
+/// The domain of a certificate's DIGEST ([`RotationCert::digest`]): a tag of its own, used
+/// for nothing else. It is neither of the two signing domains: the root never signs under it
+/// and no verifier of a block reads it. A node names with it one certificate among all the
+/// certificates that carry the same fields.
+pub const DOM_ROTATION_DIGEST: &str = "hk/v1/rotation-cert-digest";
+
 /// L-2: how far behind its `valid_from_height` a v2 certificate may still commit (blocks).
-/// Issuers write `tip + 1` (`RotationCert::issue_for` callers in hk-node: the commit-path
+/// Issuers write `tip + 1` (`RotationCert::issue_hedged_for` / `issue_hedged` callers in hk-node: the commit-path
 /// trigger, the R1.b tick and `issue-rotation <HOME> <EPOCH> <VALID_FROM> <CHAIN_ID>`), and
 /// a certificate normally commits within the issuer's next few proposer slots; the R9
 /// re-issue clock is 600 s. The revival path is a human (issue offline on the exhausted
@@ -128,6 +141,26 @@ fn put_bytes(buf: &mut Vec<u8>, b: &[u8]) {
     buf.extend_from_slice(b);
 }
 
+/// The little-endian u64 at the front of `rest`, which then starts behind it; `None` (and
+/// `rest` as it was) when fewer than eight bytes are left.
+fn take_u64(rest: &mut &[u8]) -> Option<u64> {
+    let bytes = *rest;
+    let word: [u8; 8] = bytes.get(..8)?.try_into().ok()?;
+    *rest = bytes.get(8..)?;
+    Some(u64::from_le_bytes(word))
+}
+
+/// The length-prefixed byte string at the front of `rest` (what [`put_bytes`] wrote), which
+/// then starts behind it; `None` when the length word or the bytes it promises are not all
+/// there. The length is only ever compared with what is left: nothing is allocated from it.
+fn take_bytes<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let len = usize::try_from(take_u64(rest)?).ok()?;
+    let bytes = *rest;
+    let head = bytes.get(..len)?;
+    *rest = bytes.get(len..)?;
+    Some(head)
+}
+
 impl RotationCert {
     /// The exact bytes the root signs: domain tag ‖ 0x00 ‖ (v2 only: length-prefixed
     /// chain id) ‖ length-prefixed root_pk ‖ length-prefixed operational pubkey ‖ epoch ‖
@@ -192,6 +225,96 @@ impl RotationCert {
     ) -> Self {
         let domain = if valid_from_height >= v2_from { RotationDomain::V2 } else { RotationDomain::V1 };
         Self::issue(root, domain, chain_id, new_op_pk, epoch, valid_from_height)
+    }
+
+    /// [`issue`](Self::issue) with a HEDGED root signature (`RootSecret::sign_hedged`): the
+    /// same signed bytes, a signature with fresh randomness. Two calls with equal arguments
+    /// give two certificates that differ in `root_sig` and so in their
+    /// [`digest`](Self::digest); every verifier accepts both exactly as it accepts a
+    /// certificate of `issue`, because verification is the same. For a node that issues a
+    /// certificate for its own seat and keeps a record of exactly the certificate it made: the
+    /// digest then names that one act of issuing, and equal fields signed again, by anyone who
+    /// holds the root, give another digest. `Err` only when the random source answers an
+    /// error; no certificate is made then.
+    pub fn issue_hedged(
+        root: &RootSecret,
+        domain: RotationDomain,
+        chain_id: &str,
+        new_op_pk: HkPub,
+        epoch: u64,
+        valid_from_height: u64,
+    ) -> Result<Self, String> {
+        let root_pk = root.public_bytes().to_vec();
+        let msg = Self::signing_bytes(domain, chain_id, &root_pk, &new_op_pk, epoch, valid_from_height);
+        let root_sig = root
+            .sign_hedged(&msg)
+            .map_err(|e| format!("rotation cert: the root signature could not be made ({e})"))?;
+        Ok(Self { root_pk, new_op_pk, epoch, valid_from_height, root_sig })
+    }
+
+    /// [`issue_for`](Self::issue_for) with a hedged root signature: the domain is chosen by
+    /// `valid_from_height` against `v2_from` exactly as there, and the certificate is signed
+    /// as [`issue_hedged`](Self::issue_hedged) signs it.
+    pub fn issue_hedged_for(
+        root: &RootSecret,
+        chain_id: &str,
+        v2_from: u64,
+        new_op_pk: HkPub,
+        epoch: u64,
+        valid_from_height: u64,
+    ) -> Result<Self, String> {
+        let domain = if valid_from_height >= v2_from { RotationDomain::V2 } else { RotationDomain::V1 };
+        Self::issue_hedged(root, domain, chain_id, new_op_pk, epoch, valid_from_height)
+    }
+
+    /// The digest that names this ONE certificate: SHAKE-256 under [`DOM_ROTATION_DIGEST`]
+    /// over every field, the root signature included, each as a length-prefixed part in this
+    /// order: `root_pk`, the operational public key, `epoch` (8 bytes little-endian),
+    /// `valid_from_height` (8 bytes little-endian), `root_sig`. Two certificates have one
+    /// digest only when all five are equal, so a certificate with the same fields and another
+    /// signature has another digest. It is computed over the bytes as they stand and checks
+    /// nothing: a digest says which certificate, not that the certificate is valid. No block
+    /// is judged by it.
+    pub fn digest(&self) -> [u8; 32] {
+        let epoch = self.epoch.to_le_bytes();
+        let valid_from_height = self.valid_from_height.to_le_bytes();
+        shake256_32(
+            DOM_ROTATION_DIGEST,
+            &[&self.root_pk[..], &self.new_op_pk.0[..], &epoch[..], &valid_from_height[..], &self.root_sig[..]],
+        )
+    }
+
+    /// The certificate as one byte string for a node's own files: length-prefixed `root_pk` ‖
+    /// length-prefixed operational public key ‖ `epoch` ‖ `valid_from_height` ‖ length-prefixed
+    /// `root_sig`, every length and number 8 bytes little-endian. It is no wire format and no
+    /// signing preimage; [`from_record_bytes`](Self::from_record_bytes) reads it back to an
+    /// equal certificate, with an equal [`digest`](Self::digest).
+    pub fn to_record_bytes(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(self.root_pk.len() + self.new_op_pk.0.len() + self.root_sig.len() + 40);
+        put_bytes(&mut buf, &self.root_pk);
+        put_bytes(&mut buf, &self.new_op_pk.0);
+        buf.extend_from_slice(&self.epoch.to_le_bytes());
+        buf.extend_from_slice(&self.valid_from_height.to_le_bytes());
+        put_bytes(&mut buf, &self.root_sig);
+        buf
+    }
+
+    /// Read back what [`to_record_bytes`](Self::to_record_bytes) wrote. Total: `None` for any
+    /// bytes that are not exactly one such record (cut short, a length that promises more
+    /// than is there, bytes left over), never a panic, and nothing is allocated beyond the
+    /// length of `bytes`. It checks no signature and no field: the answer is the certificate
+    /// the bytes spell, to be judged like any other.
+    pub fn from_record_bytes(bytes: &[u8]) -> Option<Self> {
+        let mut rest = bytes;
+        let root_pk = take_bytes(&mut rest)?.to_vec();
+        let new_op_pk = HkPub(take_bytes(&mut rest)?.to_vec());
+        let epoch = take_u64(&mut rest)?;
+        let valid_from_height = take_u64(&mut rest)?;
+        let root_sig = take_bytes(&mut rest)?.to_vec();
+        if !rest.is_empty() {
+            return None;
+        }
+        Some(Self { root_pk, new_op_pk, epoch, valid_from_height, root_sig })
     }
 
     /// Check only that the root signature is well-formed and authentic under `domain` (not
@@ -534,6 +657,191 @@ mod tests {
             // And a v1 cert applies there exactly as before.
             let v1 = RotationCert::issue(&root, RotationDomain::V1, "", new_op.clone(), 1, 0);
             assert_eq!(set.apply_rotation(&v1, &v1_rules(4)).unwrap().get_by_address(&addr_a).unwrap().epoch, 1);
+        });
+    }
+
+    /// A certificate with hand-made bytes in every field (no signature is made or checked:
+    /// the digest and the record bytes read the fields as they stand).
+    fn plain_cert() -> RotationCert {
+        RotationCert {
+            root_pk: vec![0xaa; 48],
+            new_op_pk: HkPub(vec![0xbb; 60]),
+            epoch: 7,
+            valid_from_height: 1234,
+            root_sig: vec![0xcc; 96],
+        }
+    }
+
+    /// The digest of a certificate covers every field and the signature: a change of any one
+    /// of the five gives another digest, also a single bit of the signature, also a byte
+    /// moved from the end of one field to the front of the next, and all those digests are
+    /// different from each other. Equal certificates have equal digests. The digest is the
+    /// SHAKE-256 of the five length-prefixed parts under its own tag, which is neither
+    /// signing domain.
+    /// Caught mutant: leave the signature (or any other field) out of the digest and the
+    /// certificate changed in that field keeps the digest; hash the fields with no length in
+    /// front and the moved byte keeps it.
+    #[test]
+    fn the_digest_of_a_certificate_changes_with_every_field_and_with_the_signature() {
+        let base = plain_cert();
+        assert_eq!(base.digest(), plain_cert().digest(), "equal certificates, equal digests");
+
+        let mut changed: Vec<(&str, RotationCert)> = Vec::new();
+        let mut c = plain_cert();
+        c.root_pk[0] ^= 1;
+        changed.push(("the first byte of root_pk", c));
+        let mut c = plain_cert();
+        c.root_pk[47] ^= 0x80;
+        changed.push(("the last byte of root_pk", c));
+        let mut c = plain_cert();
+        c.new_op_pk.0[0] ^= 1;
+        changed.push(("the first byte of the operational key", c));
+        let mut c = plain_cert();
+        c.new_op_pk.0[59] ^= 0x80;
+        changed.push(("the last byte of the operational key", c));
+        let mut c = plain_cert();
+        c.epoch = 8;
+        changed.push(("the epoch", c));
+        let mut c = plain_cert();
+        c.epoch = 7 + (1 << 56);
+        changed.push(("the top byte of the epoch", c));
+        let mut c = plain_cert();
+        c.valid_from_height = 1235;
+        changed.push(("valid_from_height", c));
+        let mut c = plain_cert();
+        c.valid_from_height = 1234 + (1 << 56);
+        changed.push(("the top byte of valid_from_height", c));
+        let mut c = plain_cert();
+        (c.epoch, c.valid_from_height) = (1234, 7);
+        changed.push(("the epoch and valid_from_height swapped", c));
+        let mut c = plain_cert();
+        c.root_sig[0] ^= 1;
+        changed.push(("the first byte of the signature", c));
+        let mut c = plain_cert();
+        c.root_sig[95] ^= 0x80;
+        changed.push(("the last bit of the signature", c));
+        let mut c = plain_cert();
+        c.root_sig.push(0xcc);
+        changed.push(("a longer signature", c));
+        let mut c = plain_cert();
+        c.root_sig.clear();
+        changed.push(("no signature", c));
+        // A byte moved across a field boundary: the bytes in a row stay the same.
+        let mut c = plain_cert();
+        c.root_pk = vec![0xaa; 47];
+        let mut moved = vec![0xaau8];
+        moved.extend_from_slice(&[0xbbu8; 60]);
+        c.new_op_pk = HkPub(moved);
+        changed.push(("a byte moved from root_pk to the operational key", c));
+
+        let mut seen = vec![base.digest()];
+        for (what, cert) in &changed {
+            let digest = cert.digest();
+            assert_ne!(*cert, base, "{what}");
+            assert!(!seen.contains(&digest), "{what}: the digest is one no other certificate here has");
+            seen.push(digest);
+        }
+
+        // The preimage, written out.
+        let want = shake256_32(
+            "hk/v1/rotation-cert-digest",
+            &[&[0xaa; 48][..], &[0xbb; 60][..], &7u64.to_le_bytes()[..], &1234u64.to_le_bytes()[..], &[0xcc; 96][..]],
+        );
+        assert_eq!(base.digest(), want);
+        assert_eq!(DOM_ROTATION_DIGEST, "hk/v1/rotation-cert-digest");
+        assert_ne!(DOM_ROTATION_DIGEST, DOM_ROTATION_V1);
+        assert_ne!(DOM_ROTATION_DIGEST, DOM_ROTATION_V2);
+    }
+
+    /// The record bytes of a certificate read back to an equal certificate with an equal
+    /// digest, and the reader is total: every cut of the bytes, bytes left over, and a length
+    /// word that promises more than is there are all answered `None`.
+    /// Caught mutant: accept bytes left over and the record with one more byte reads back;
+    /// leave a field out of the record bytes and the certificate read back is not equal.
+    #[test]
+    fn the_record_bytes_of_a_certificate_read_back_and_nothing_else_does() {
+        let cert = plain_cert();
+        let bytes = cert.to_record_bytes();
+        assert_eq!(bytes.len(), 8 + 48 + 8 + 60 + 8 + 8 + 8 + 96);
+        let back = RotationCert::from_record_bytes(&bytes).expect("its own record bytes");
+        assert_eq!(back, cert);
+        assert_eq!(back.digest(), cert.digest());
+
+        // Empty fields are fields too.
+        let empty = RotationCert { root_pk: Vec::new(), new_op_pk: HkPub(Vec::new()), epoch: 0, valid_from_height: 0, root_sig: Vec::new() };
+        assert_eq!(RotationCert::from_record_bytes(&empty.to_record_bytes()), Some(empty));
+
+        for cut in 0..bytes.len() {
+            assert_eq!(RotationCert::from_record_bytes(&bytes[..cut]), None, "cut at {cut}");
+        }
+        let mut longer = bytes.clone();
+        longer.push(0);
+        assert_eq!(RotationCert::from_record_bytes(&longer), None, "a byte left over");
+
+        // A first length word of the largest number: answered at once, nothing allocated from it.
+        let mut huge = bytes.clone();
+        huge[..8].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(RotationCert::from_record_bytes(&huge), None);
+        // The last length word one above what is there.
+        let at = 8 + 48 + 8 + 60 + 8 + 8;
+        let mut over = bytes.clone();
+        over[at..at + 8].copy_from_slice(&97u64.to_le_bytes());
+        assert_eq!(RotationCert::from_record_bytes(&over), None);
+    }
+
+    /// A node that issues hedged makes a certificate no second issue repeats: two hedged
+    /// certificates with equal fields differ in their signature and in their digest, and both
+    /// are accepted under the registered root like any certificate. The deterministic issue
+    /// with the same fields is equal to itself at every call, with one digest, and is neither
+    /// of the two. The hedged issue picks its domain by the height exactly as the
+    /// deterministic one does.
+    /// Caught mutant: sign the hedged certificate without fresh randomness and the two
+    /// certificates, and their digests, are equal.
+    #[test]
+    fn two_hedged_certificates_with_equal_fields_differ_and_both_verify() {
+        on_big_stack(|| {
+            let root = RootSecret::from_seed(&[31u8; 32]);
+            let root_pk = root.public_bytes().to_vec();
+            let op = HkPub(vec![4u8; 60]);
+
+            let first = RotationCert::issue_hedged(&root, RotationDomain::V2, CHAIN, op.clone(), 3, 501).expect("hedged issue");
+            let second = RotationCert::issue_hedged(&root, RotationDomain::V2, CHAIN, op.clone(), 3, 501).expect("hedged issue");
+            assert_eq!(
+                (&first.root_pk, &first.new_op_pk, first.epoch, first.valid_from_height),
+                (&second.root_pk, &second.new_op_pk, second.epoch, second.valid_from_height),
+                "equal fields"
+            );
+            assert_eq!(first.root_sig.len(), ROOT_SIG_LEN);
+            assert_ne!(first.root_sig, second.root_sig, "two hedged signatures over one certificate body");
+            assert_ne!(first, second);
+            assert_ne!(first.digest(), second.digest());
+            for cert in [&first, &second] {
+                assert!(cert.verify_sig(RotationDomain::V2, CHAIN));
+                assert!(!cert.verify_sig(RotationDomain::V1, ""));
+                assert_eq!(cert.verify_against(&root_pk, Some(2), &v2_rules(500)), Ok(()));
+            }
+
+            let fixed = RotationCert::issue(&root, RotationDomain::V2, CHAIN, op.clone(), 3, 501);
+            let again = RotationCert::issue(&root, RotationDomain::V2, CHAIN, op.clone(), 3, 501);
+            assert_eq!(fixed, again, "the deterministic issue is equal to itself");
+            assert_eq!(fixed.digest(), again.digest());
+            assert_ne!(fixed.root_sig, first.root_sig);
+            assert_ne!(fixed.root_sig, second.root_sig);
+            assert_ne!(fixed.digest(), first.digest());
+
+            // The domain by the height, as `issue_for` picks it.
+            let before = RotationCert::issue_hedged_for(&root, CHAIN, 1_000, op.clone(), 3, 999).expect("hedged issue");
+            let after = RotationCert::issue_hedged_for(&root, CHAIN, 1_000, op.clone(), 3, 1_000).expect("hedged issue");
+            assert!(before.verify_sig(RotationDomain::V1, ""));
+            assert!(!before.verify_sig(RotationDomain::V2, CHAIN));
+            assert!(after.verify_sig(RotationDomain::V2, CHAIN));
+            assert!(!after.verify_sig(RotationDomain::V1, ""));
+
+            // A hedged certificate keeps its digest through its record bytes.
+            let back = RotationCert::from_record_bytes(&first.to_record_bytes()).expect("its own record bytes");
+            assert_eq!(back, first);
+            assert_eq!(back.digest(), first.digest());
+            assert!(back.verify_sig(RotationDomain::V2, CHAIN));
         });
     }
 }

@@ -17,7 +17,7 @@ cold treasury (account-new, sealed, offline machine)  ──account-send──�
 ```
 
 - **Hot** = the directory `faucet-serve` runs on. Holds `account.json` (sealed) and
-  `faucet-cooldowns.json`. Balance target: a few days of drips (see §3).
+  `faucet-cooldowns.json` and, since hk-node v0.19.15, also `faucet-signed.json` (§4b). Balance target: a few days of drips (see §3).
 - **Cold** = the genesis treasury (or any funded account) on a machine that is not the
   faucet host. Its `account.json` is sealed; it signs one transfer per refill and nothing
   else. The old rule "stop the faucet before a treasury send" is gone — two accounts, two
@@ -71,7 +71,7 @@ caps: scale the float so the watermark is ≥ 7 days of the cap.
 
 ```json
 { "ok": true, "faucet_account": "…", "faucet_balance_micro": 4321000000, "drip_micro": 100000,
-  "fee": {…}, "low": false, "low_watermark_micro": 1000000000, "reserve_micro": 200000, "drips_left": 43208 }
+  "fee": {…}, "low": false, "low_watermark_micro": 1000000000, "reserve_micro": 200000, "drips_left": 43208, "signer_stopped": null }
 ```
 - `low: true` → refill (§5). The site's faucet page can show it; an uptime checker can
   alert on the string `"low":true`.
@@ -80,6 +80,35 @@ caps: scale the float so the watermark is ≥ 7 days of the cap.
   nothing — no ratchet index is spent on a transfer the chain would refuse.
 - The service log says `⚠ faucet low:` on every drip under the watermark and `⚠ faucet
   dry:` on every refusal.
+- `signer_stopped` (hk-node v0.19.15) is `null` in normal work. When it reads `{"index": N, "payloads_signed": 2}`,
+  `ok` is `false` and every drip is refused with **503** `the faucet signs nothing at the moment — try again later`:
+  index N of the faucet's one-time account key carries as many signed payloads as the faucet signs at one index,
+  and the account's nonce on the chain has not passed it. The faucet goes on by itself, at the next index, when
+  a block carries a transaction of the faucet's account at index N. The service log says so once per index at
+  ERROR, at a start as well. A restart changes nothing; leave `faucet-signed.json` as it is (§4b).
+- A **503** that carries `retry_after_secs` (and `passing_index`) is no fault and needs no operator. The index
+  the signer stands at carries a signed payload already, so the faucet first passes that index with a transfer
+  of its own (the smallest amount, from its account to itself), and the drip asked for at that moment is
+  answered as not paid. The caller keeps no cool-down and asks again after `retry_after_secs` seconds (5).
+- An answer whose `error` begins `the drip was not paid` and that carries `not_proposed` (`reason`, `height`) or
+  `refused_before` (`detail`) means what it says: that drip is in no block, and the caller asks again. Both
+  come with HTTP 500, and in both cases the caller's cool-down and the daily count go back.
+
+## 4b · The record of signed payloads — `faucet-signed.json` (hk-node v0.19.15)
+
+`faucet-serve` keeps a file `faucet-signed.json` in the hot directory, next to `account.json`. For each index
+of the faucet's one-time account key that the chain is not known to have passed, it holds how many payloads the
+faucet has signed there: at most two, and only the first of them is a drip. The count is on disk before a
+signature exists, so neither a second drip nor a restart brings a further payload to an index.
+
+- The file is kept with the wallet: across a restart, an upgrade and a move of the hot directory.
+- It is never removed and never replaced by an older copy. A backup of the hot directory is not put back over
+  a directory the faucet has run on since.
+- A start that cannot read the file, or reads a file that is not the record, does not start
+  (`the faucet's record of signed indexes cannot be read`): where the service's user may not read it, make it
+  readable; in no case remove it or put an older copy in its place. A hot directory that never ran on this
+  release has no such file; the faucet makes it by itself.
+- It holds indexes, counts and digests, and no key.
 
 ## 5 · Refill (from the cold machine, any time, no faucet restart)
 
@@ -107,8 +136,8 @@ drip — the native drip keeps working. Nothing about the cold treasury changes.
 
 If the faucet host is ever suspected compromised: make a new hot account (§2), fund it
 with a small float, repoint the unit, restart; sweep whatever is left in the old hot
-account back to the treasury with `account-send` from a copy of its (sealed) directory.
-The cold treasury never changes and never touched that host.
+account back to the treasury with `account-send` on its (sealed) directory itself, where no service runs on it any more, and (hk-node v0.19.15) only when the account's nonce on the chain (`hk_getAccount`, the field `nonce`) has passed every index that its `faucet-signed.json` names (§4b).
+The cold treasury never changes and never touched that host. A new hot account starts with no `faucet-signed.json`, and the old directory keeps its own (§4b). When a hot directory is only moved (another path, another machine), stop the service first, move the whole directory — `account.json`, `faucet-cooldowns.json` and `faucet-signed.json` together — and start the service at the new place only. A hot directory is used in one place: never start `faucet-serve` on the old copy again, never sign with `account-send` from a copy of it, and put no backup of it back over a directory the faucet has run on since (§4b).
 
 ## 7 · What is and is not protected
 

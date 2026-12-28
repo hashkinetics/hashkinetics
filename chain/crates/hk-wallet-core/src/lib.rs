@@ -44,7 +44,7 @@ use hk_state::tx::Tx;
 use serde_json::json;
 
 use crate::account::{commit_at, fmt_amount, fmt_amount_dec, parse_amount, parse_amount_dec, parse_h256, sign_tx, AccountFile};
-use crate::client::{AssetMeta, Http, USD};
+use crate::client::{AssetMeta, Http, TxAnswer, USD};
 use crate::vault::{mobile_profile, write_atomic, Vault};
 
 uniffi::setup_scaffolding!();
@@ -916,12 +916,20 @@ impl Wallet {
                 return Err(WalletError::msg(format!("submit failed (nonce rolled back): {e}")));
             }
         };
-        // 4) Receipt: wait up to ~60 s — a slow block must not strand a ratchet index.
+        // 4) Receipt: wait up to ~60 s — a slow block must not strand a ratchet index. Only a
+        //    receipt of a committed block ends the wait early (`wait_step`). When the node
+        //    answers "not proposed" the wait goes on to the same deadline — a receipt may
+        //    still come — and nothing is rolled back for it.
+        let mut last = TxAnswer::Nothing;
         for _ in 0..75 {
             std::thread::sleep(Duration::from_millis(800));
-            if let Some(r) = http.receipt(&txid) {
-                if r.starts_with("rejected") {
-                    rollback(&mut file);
+            last = http.tx_answer(&txid);
+            let step = wait_step(&last);
+            if step.rolls_the_nonce_back() {
+                rollback(&mut file);
+            }
+            match step {
+                WaitStep::Refused(r) => {
                     let why = if r.contains("protocol fee") {
                         "the network fee could not be paid — keep a little native balance back for it".to_string()
                     } else {
@@ -929,17 +937,80 @@ impl Wallet {
                     };
                     return Err(WalletError::msg(format!("Chain refused: {why} (nonce rolled back)")));
                 }
-                let summary = format!("{ok_label}  tx {}…  ({r})", short(&txid));
-                self.log("ok", summary.clone(), Some(self.explorer_tx(&txid)));
-                return Ok(TxResult { explorer_url: self.explorer_tx(&txid), txid, receipt: r, summary });
+                WaitStep::Applied(r) => {
+                    let summary = format!("{ok_label}  tx {}…  ({r})", short(&txid));
+                    self.log("ok", summary.clone(), Some(self.explorer_tx(&txid)));
+                    return Ok(TxResult { explorer_url: self.explorer_tx(&txid), txid, receipt: r, summary });
+                }
+                WaitStep::KeepWaiting => {}
             }
         }
-        self.log(
-            "info",
-            format!("No receipt after 60 s for {}… — probably still pending; refresh in a minute (the nonce stays advanced; nothing to redo).", short(&txid)),
-            Some(self.explorer_tx(&txid)),
-        );
-        Err(WalletError::msg(format!("no receipt after 60 s for {} — check the explorer", short(&txid))))
+        let end = no_receipt_end(short(&txid), &last);
+        self.log(end.level, end.line, Some(self.explorer_tx(&txid)));
+        Err(WalletError::msg(end.error))
+    }
+}
+
+/// What `send_payload`'s wait does with one answer of the node about its transaction.
+#[derive(Debug, PartialEq, Eq)]
+enum WaitStep {
+    /// A receipt of a committed block that applied the transaction (its detail): done.
+    Applied(String),
+    /// A receipt of a committed block that refused it (its detail): the send fails and the
+    /// nonce is rolled back.
+    Refused(String),
+    /// No receipt yet — nothing answered, or "not proposed" by the node asked: the wait goes
+    /// on to its deadline, and nothing is rolled back.
+    KeepWaiting,
+}
+
+impl WaitStep {
+    /// The reserved nonce goes back only for a refusal that is in a block.
+    fn rolls_the_nonce_back(&self) -> bool {
+        matches!(self, WaitStep::Refused(_))
+    }
+}
+
+fn wait_step(answer: &TxAnswer) -> WaitStep {
+    match answer {
+        TxAnswer::OnChain { detail } if detail.starts_with("rejected") => WaitStep::Refused(detail.clone()),
+        TxAnswer::OnChain { detail } => WaitStep::Applied(detail.clone()),
+        TxAnswer::NotProposed { .. } | TxAnswer::Nothing => WaitStep::KeepWaiting,
+    }
+}
+
+/// How a send ends when its wait passes the deadline without a receipt of a committed block.
+struct NoReceiptEnd {
+    level: &'static str,
+    /// The progress line.
+    line: String,
+    /// The error the send returns.
+    error: String,
+}
+
+/// The end of a send whose wait passed its deadline, from the node's last answer. "Not
+/// proposed": the line and the error say that the node asked did not propose the
+/// transaction, with the reason and the height, that this is no receipt and not final, and
+/// that the next send starts from the chain's nonce (step 1 of `send_payload` reads it).
+/// Anything else: the transaction is taken as still pending.
+fn no_receipt_end(txid_short: &str, last: &TxAnswer) -> NoReceiptEnd {
+    match last {
+        TxAnswer::NotProposed { reason, height } => NoReceiptEnd {
+            level: "error",
+            line: format!(
+                "No receipt after 60 s for {txid_short}… — the node asked did not propose this transaction: it left it out of the block it built at height {height}, because the chain would have refused it: {reason}. It is in no block and took no nonce and no fee. This is not final: another node may still include it. The next send starts from the chain's nonce."
+            ),
+            error: format!(
+                "Not proposed by the node asked: {reason} (left out of the block it built at height {height}; in no block, no fee taken; not final — another node may still include it; the next send starts from the chain's nonce) — tx {txid_short}"
+            ),
+        },
+        TxAnswer::OnChain { .. } | TxAnswer::Nothing => NoReceiptEnd {
+            level: "info",
+            line: format!(
+                "No receipt after 60 s for {txid_short}… — probably still pending; refresh in a minute (the nonce stays advanced; nothing to redo)."
+            ),
+            error: format!("no receipt after 60 s for {txid_short} — check the explorer"),
+        },
     }
 }
 
@@ -1207,5 +1278,55 @@ mod tests {
         assert!(!w.notes_asset(asset).unwrap().is_empty());
         assert!(w.notes().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod not_proposed_tests {
+    use super::{no_receipt_end, wait_step, WaitStep};
+    use crate::client::TxAnswer;
+
+    fn left_out() -> TxAnswer {
+        TxAnswer::NotProposed { reason: "insufficient balance".to_string(), height: 44 }
+    }
+
+    /// On "not proposed" a send keeps waiting for a receipt of a committed block and rolls
+    /// nothing back; only a refusal that is in a block rolls the nonce back; an applied
+    /// receipt ends the send well.
+    #[test]
+    fn a_send_keeps_waiting_on_not_proposed_and_rolls_nothing_back() {
+        let step = wait_step(&left_out());
+        assert_eq!(step, WaitStep::KeepWaiting);
+        assert!(!step.rolls_the_nonce_back());
+        let step = wait_step(&TxAnswer::Nothing);
+        assert_eq!(step, WaitStep::KeepWaiting);
+        assert!(!step.rolls_the_nonce_back());
+        let step = wait_step(&TxAnswer::OnChain { detail: "rejected: insufficient balance".to_string() });
+        assert_eq!(step, WaitStep::Refused("rejected: insufficient balance".to_string()));
+        assert!(step.rolls_the_nonce_back());
+        let step = wait_step(&TxAnswer::OnChain { detail: "ok".to_string() });
+        assert_eq!(step, WaitStep::Applied("ok".to_string()));
+        assert!(!step.rolls_the_nonce_back());
+    }
+
+    /// When the deadline passes and the node's last answer was "not proposed", the line and
+    /// the error carry the reason and the height, say that this is not final and that the
+    /// next send starts from the chain's nonce, and read neither as a receipt of a refusal
+    /// nor as a pending transaction; with no answer the send ends as a pending one.
+    #[test]
+    fn the_end_of_a_send_the_node_did_not_propose_carries_the_reason() {
+        let end = no_receipt_end("0011223344556677", &left_out());
+        assert_eq!(end.level, "error");
+        for text in [&end.line, &end.error] {
+            assert!(text.contains("insufficient balance") && text.contains("height 44"), "{text}");
+            assert!(text.contains("did not propose") || text.contains("Not proposed"), "{text}");
+            assert!(text.contains("not final") && text.contains("the chain's nonce"), "{text}");
+            assert!(text.contains("0011223344556677"), "{text}");
+            assert!(!text.contains("rejected") && !text.contains("pending") && !text.contains("rolled back"), "{text}");
+        }
+        let end = no_receipt_end("0011223344556677", &TxAnswer::Nothing);
+        assert_eq!(end.level, "info");
+        assert!(end.line.contains("probably still pending") && end.line.contains("the nonce stays advanced"), "{}", end.line);
+        assert_eq!(end.error, "no receipt after 60 s for 0011223344556677 — check the explorer");
     }
 }

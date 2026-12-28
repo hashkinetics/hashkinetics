@@ -3,8 +3,8 @@ use malachitebft_core_driver::Output as DriverOutput;
 
 use crate::handle::decide::decide;
 use crate::handle::on_proposal;
-use crate::handle::signature::sign_proposal;
-use crate::handle::signature::sign_vote;
+use crate::handle::signature::try_sign_proposal;
+use crate::handle::signature::try_sign_vote;
 use crate::handle::vote::on_vote;
 use crate::params::HIDDEN_LOCK_ROUND;
 use crate::prelude::*;
@@ -69,6 +69,9 @@ where
 
             state.last_signed_prevote = None;
             state.last_signed_precommit = None;
+            // HK: a vote without a signature belongs to the round it was derived in. A round
+            // that starts owes no vote of the round before it.
+            state.clear_unsigned_votes();
 
             perform!(co, Effect::CancelAllTimeouts(Default::default()));
             perform!(
@@ -236,7 +239,45 @@ where
             // proposal for a height the network has already passed burns an
             // irreplaceable one-time leaf for nothing.
             if state.is_active_validator() && !state.should_abstain() {
-                let signed_proposal = sign_proposal(co, proposal.clone()).await?;
+                // HK: a proposal the signer gives no signature for ends here, and only this
+                // output ends: nothing is recorded, stored or published for it, and the
+                // outputs that follow it are handled.
+                //
+                // The round then goes on as a round does in which this node saw no proposal:
+                // the propose timeout of the proposal's round is scheduled here. No such
+                // timeout runs at this point: the one a proposer starts with was cancelled
+                // when its value arrived (`apply_driver_input`, the `ProposeValue` arm, which
+                // comes before the signature is asked for), and a proposer that proposes the
+                // valid value it holds starts its round without one. When the timeout ends,
+                // this node prevotes nil, as a seat does that received no proposal, and the
+                // round can end. This holds for a new value and for a re-proposed valid
+                // value alike.
+                let Some(signed_proposal) = try_sign_proposal(co, proposal.clone()).await? else {
+                    debug!(
+                        height = %proposal.height(),
+                        round = %proposal.round(),
+                        "This proposal got no signature: nothing is stored or published for it, \
+                         and the propose timeout of its round is scheduled"
+                    );
+
+                    perform!(
+                        co,
+                        Effect::ScheduleTimeout(
+                            Timeout::propose(proposal.round()),
+                            Default::default()
+                        )
+                    );
+
+                    return Ok(());
+                };
+
+                // HK: a proposal this node signs in this run is recorded here, once the
+                // signature is made and before `on_proposal` runs, so `on_proposal` does not
+                // hand its value to the host: that hand-over is for an own proposal that
+                // reaches this run as an input only (`State::own_values_handed`).
+                state
+                    .own_values_handed
+                    .insert((signed_proposal.round(), signed_proposal.value().id()));
 
                 if signed_proposal.pol_round().is_defined() {
                     perform!(
@@ -413,7 +454,48 @@ where
                 );
 
                 let extended_vote = extend_vote(co, vote).await?;
-                let signed_vote = sign_vote(co, extended_vote).await?;
+
+                // HK: a vote the signer gives no signature for ends here, and only this vote
+                // ends. The steps below need the signed vote (it is applied to this node's
+                // own count, published, and remembered for the rebroadcast), so none of them
+                // is taken now. The output is done without an error: the outputs that follow
+                // it, the timeouts among them, and the inputs still pending for the height are
+                // handled as they are after a signed vote.
+                let Some(signed_vote) = try_sign_vote(co, extended_vote.clone()).await? else {
+                    // THE VOTE WITHOUT A SIGNATURE. `extended_vote` is that vote, whole and
+                    // unsigned, as it was handed to the signer. It is kept, one prevote and
+                    // one precommit of the current round at most (`State::unsigned_prevote`,
+                    // `State::unsigned_precommit`), and its signature is asked for again at
+                    // every rebroadcast timeout of the round (`on_rebroadcast_timeout`), where
+                    // the steps left out here are taken once the signer signs. Nothing is
+                    // written to the WAL for it.
+                    info!(
+                        vote_type = ?extended_vote.vote_type(),
+                        round = %extended_vote.round(),
+                        "This vote got no signature and is kept: its signature is asked for again at the next rebroadcast timeout"
+                    );
+
+                    state.keep_unsigned_vote(extended_vote);
+
+                    // The rebroadcast timer of the round is scheduled as it is after a signed
+                    // vote, so the signature is asked for again one interval from now.
+                    let timeout = Timeout::rebroadcast(state.driver.round());
+                    perform!(co, Effect::ScheduleTimeout(timeout, Default::default()));
+
+                    return Ok(());
+                };
+
+                // HK: a precommit signed here ends the wait for a prevote of its round that
+                // is still kept without a signature: the signer gives no signature for a
+                // prevote it has not signed once the precommit of the round is signed, so
+                // the prevote is let go and no rebroadcast timeout asks for it again
+                // (`State::release_unsigned_prevote_behind`).
+                if state.release_unsigned_prevote_behind(&signed_vote.message) {
+                    info!(
+                        round = %signed_vote.round(),
+                        "The precommit of this round is signed: the prevote kept without a signature is not owed any more and is not asked for again"
+                    );
+                }
 
                 on_vote(co, state, metrics, signed_vote.clone()).await?;
 

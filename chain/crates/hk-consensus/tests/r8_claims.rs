@@ -196,6 +196,10 @@ struct Harness {
     /// v0.19.14: when set, the recorder's signer refuses every request, as a signing provider
     /// does that may not sign (a used-up tree, a place the sign record does not allow).
     refuse_signing: bool,
+    /// When set, the recorder's signer refuses every prevote and signs everything else, as a
+    /// signing provider does whose sign record does not allow the prevote of a round and
+    /// allows the precommit above it.
+    refuse_prevotes: bool,
 }
 
 impl Harness {
@@ -321,7 +325,7 @@ fn on_effect(h: &mut Harness, effect: Effect<HkContext>) -> Result<Resume<HkCont
             r.resume_with(())
         }
         Effect::SignVote(vote, r) => {
-            if h.refuse_signing {
+            if h.refuse_signing || (h.refuse_prevotes && vote.typ == VoteType::Prevote) {
                 rec(log, "SignRefused", format!("vote {:?} h={} r={}", vote.typ, vote.height, vote.round));
                 return Err("the signer refuses".to_string());
             }
@@ -3508,11 +3512,12 @@ fn a_certificate_that_fails_or_is_for_another_height_writes_nothing() {
     );
 }
 
-/// A signature the signer refuses ends that one input with an error, and nothing is published
-/// for it. The node stays usable: it takes the other seats' votes, decides the value they
-/// decide, and the certificate names those seats alone.
-/// Caught mutant: let the recorder sign although `refuse_signing` is set and the first
-/// `is_err` assertion fails.
+/// A signature the signer refuses ends only the vote it was asked for: the input ends without
+/// an error, and nothing is published for that vote. The node stays usable: it takes the other
+/// seats' votes, decides the value they decide, and the certificate names those seats alone.
+/// Caught mutant: let the recorder sign although `refuse_signing` is set and the `SignRefused`
+/// assertion fails; answer a signature that is not given with an error (`try_sign_vote`) and
+/// the first `is_ok` assertion fails.
 #[test]
 fn a_seat_whose_signature_is_refused_stays_up_and_decides_with_the_others() {
     const HH: u64 = 42; // round 0 of 42 belongs to another seat
@@ -3528,7 +3533,7 @@ fn a_seat_whose_signature_is_refused_stays_up_and_decides_with_the_others() {
     // The proposal of round 0 asks for our prevote: refused.
     n.feed(Input::Proposal(honest_proposal(HH, Round::new(0), p0, b"V")));
     let refused = n.try_feed(proposed_value(HH, Round::new(0), p0, b"V"));
-    assert!(refused.is_err(), "the refused signature ends the input with an error");
+    assert!(refused.is_ok(), "the refused signature ends its vote and the input ends without an error: {refused:?}");
     assert_eq!(n.h.details("SignRefused"), vec![format!("vote Prevote h={HH} r=0")]);
     assert_eq!(n.h.count("PublishConsensusMsg"), 0, "nothing is published for it");
     assert!(held(&n, 0, VoteType::Prevote, me).is_empty(), "and no vote of ours is held");
@@ -3546,4 +3551,1628 @@ fn a_seat_whose_signature_is_refused_stays_up_and_decides_with_the_others() {
     let names = named(&n.h.decided[0]);
     assert_eq!(names.len(), 3);
     assert!(!names.contains(&me), "the certificate names the seats that signed");
+}
+
+// ---------------------------------------------------------------------------------------------
+// A proposer that starts again inside its own round. The value of this node's own signed
+// proposal goes to the host when that proposal reaches consensus as an input (read back from
+// the WAL, or returned by a peer): once per round and value, per height and run, and before the
+// driver is given the proposal. A proposal signed in the run is not handed back. The host's
+// answer changes nothing. The record of what was handed over is per height.
+// ---------------------------------------------------------------------------------------------
+
+/// A height whose round 0 is this node's own (four equal seats, this node at index 0); its
+/// round 1 belongs to another seat.
+const OWN: u64 = H + 1;
+
+/// The value with these bytes as this node's host gives it for round 0 of height `OWN`.
+fn own_value(txs: &[u8]) -> Input<HkContext> {
+    Input::Propose(malachitebft_core_consensus::LocallyProposedValue::new(
+        HkHeight::new(OWN),
+        Round::new(0),
+        HkValue::new(Bytes::copy_from_slice(txs)),
+    ))
+}
+
+/// This node as the proposer of round 0 of height `OWN`, given the value with these bytes by
+/// its host: the engine writes the value to the WAL, signs the proposal, writes it, and
+/// prevotes it.
+fn proposer_with_value(txs: &[u8]) -> Node {
+    let mut n = Node::at(OWN);
+    n.start_height(OWN);
+    assert_eq!(n.proposer(OWN, 0), n.addrs[0], "round 0 of this height is this node's own");
+    n.feed(own_value(txs));
+    n
+}
+
+/// What each of these WAL entries is, in order.
+fn entry_kinds(wal: &[WalEntry<HkContext>]) -> Vec<&'static str> {
+    wal.iter()
+        .map(|entry| match entry {
+            WalEntry::ConsensusMsg(SignedConsensusMsg::Vote(_)) => "vote",
+            WalEntry::ConsensusMsg(SignedConsensusMsg::Proposal(_)) => "proposal",
+            WalEntry::Timeout(_) => "timeout",
+            WalEntry::ProposedValue(_) => "value",
+        })
+        .collect()
+}
+
+/// The first proposal among these WAL entries.
+fn proposal_entry(wal: &[WalEntry<HkContext>]) -> SignedProposal<HkContext> {
+    wal.iter()
+        .find_map(|entry| match entry {
+            WalEntry::ConsensusMsg(SignedConsensusMsg::Proposal(p)) => Some(p.clone()),
+            _ => None,
+        })
+        .expect("a proposal entry")
+}
+
+/// The inputs a restart feeds for the value entries and the proposal entries among these, in
+/// the order they were written.
+fn value_and_proposal_inputs(wal: &[WalEntry<HkContext>]) -> Vec<Input<HkContext>> {
+    replay_inputs(wal)
+        .into_iter()
+        .filter(|input| matches!(input, Input::ProposedValue(..) | Input::Proposal(_)))
+        .collect()
+}
+
+/// The proposer of a round writes the value and then its signed proposal to the WAL. A node
+/// with the same address that reads those entries back in order hands its host the value of
+/// that proposal exactly once, naming itself and the value, before it votes; it signs no
+/// proposal. The same proposal again, as a peer returns it, is not handed over a second time.
+/// Caught mutant: never raise the hand-over for an own proposal and the count is 0; raise it
+/// without the record of what was handed over and the last count is 2.
+#[test]
+fn a_proposal_of_this_node_read_back_from_the_log_is_handed_to_the_host_once() {
+    let first = proposer_with_value(b"V");
+    let me = first.addrs[0];
+    let id = HkValue::new(Bytes::copy_from_slice(b"V")).id();
+    assert_eq!(first.h.count("SignProposal"), 1, "{:?}", first.h.kinds());
+    let wal = first.h.wal.clone();
+    let kinds = entry_kinds(&wal);
+    assert_eq!(kinds[..2].to_vec(), vec!["value", "proposal"], "the value is written before its proposal: {kinds:?}");
+    drop(first);
+
+    let mut n = replayed(OWN, &wal);
+    assert_eq!(n.addrs[0], me, "the same seat");
+    assert_eq!(n.h.count("SignProposal"), 0, "the proposal of the WAL is used: none is signed");
+    let handed = n.h.details("VerifiedProposal");
+    assert_eq!(handed.len(), 1, "{:?}", n.h.kinds());
+    assert!(handed[0].contains(&format!("h={OWN} r=0 ")), "{}", handed[0]);
+    assert!(handed[0].contains(&format!("addr={me}")), "this node's own proposal: {}", handed[0]);
+    assert!(handed[0].contains(&format!("value={id}")), "{}", handed[0]);
+    assert!(handed[0].contains("sig=honest"), "{}", handed[0]);
+    assert!(n.st.own_values_handed.contains(&(Round::new(0), id)), "the pair is recorded");
+
+    // The host is given the value before the driver is given the proposal.
+    let effects = n.h.kinds();
+    let handed_at = effects.iter().position(|k| *k == "VerifiedProposal").expect("handed over");
+    let voted_at = effects.iter().position(|k| *k == "SignVote").expect("the node prevotes its proposal again");
+    assert!(handed_at < voted_at, "the hand-over comes before the vote: {effects:?}");
+
+    // The same proposal again, as a peer returns it.
+    n.feed(Input::Proposal(proposal_entry(&wal)));
+    assert_eq!(n.h.count("VerifiedProposal"), 1, "once per round and value: {:?}", n.h.kinds());
+}
+
+/// A proposal this node signs in this run is not handed to its host: not when it is signed, and
+/// not when a peer returns it.
+/// Caught mutant: leave the record out where the proposal is signed (`handle/driver.rs`, the
+/// `Propose` arm) and the first count is 1.
+#[test]
+fn a_proposal_this_node_signs_is_not_handed_to_the_host_in_that_run() {
+    let mut n = proposer_with_value(b"V");
+    let id = HkValue::new(Bytes::copy_from_slice(b"V")).id();
+    assert_eq!(n.h.details("SignProposal").len(), 1, "{:?}", n.h.kinds());
+    assert_eq!(n.h.count("VerifiedProposal"), 0, "{:?}", n.h.kinds());
+    assert_eq!(n.h.count("SignVote"), 1, "the node prevotes its proposal: {:?}", n.h.details("SignVote"));
+    assert!(n.st.own_values_handed.contains(&(Round::new(0), id)), "recorded where it is signed");
+
+    let returned = proposal_entry(&n.h.wal);
+    n.feed(Input::Proposal(returned));
+    assert_eq!(n.h.count("VerifiedProposal"), 0, "{:?}", n.h.kinds());
+    assert_eq!(n.h.count("SignVote"), 1, "and no second vote is cast");
+}
+
+/// After the hand-over of a value read back from the WAL, the host's answer (the proposed value
+/// it builds from the proposal it was handed) asks for no signature, writes nothing to the WAL,
+/// does not ask the host again, and leaves the driver where it is: the same round, step, lock
+/// and valid value.
+#[test]
+fn the_hosts_answer_for_a_handed_back_value_asks_for_no_signature_and_writes_nothing() {
+    let first = proposer_with_value(b"V");
+    let me = first.addrs[0];
+    let wal = first.h.wal.clone();
+    drop(first);
+
+    let mut n = replayed(OWN, &wal);
+    assert_eq!(n.h.count("VerifiedProposal"), 1, "the value was handed to the host: {:?}", n.h.kinds());
+    assert!(n.st.driver.step_is_prevote(), "the node has prevoted its proposal: {}", driver_state(&n));
+    let before = driver_state(&n);
+    let written = n.h.wal.len();
+    n.h.clear();
+
+    n.feed(proposed_value(OWN, Round::new(0), me, b"V"));
+    assert_eq!(n.h.count("SignVote"), 0, "{:?}", n.h.details("SignVote"));
+    assert_eq!(n.h.count("SignProposal"), 0, "{:?}", n.h.details("SignProposal"));
+    assert_eq!(n.h.count("WalAppend"), 0, "the value is held: {:?}", n.h.details("WalAppend"));
+    assert_eq!(n.h.wal.len(), written, "nothing is written to the WAL");
+    assert_eq!(n.h.count("VerifiedProposal"), 0, "the answer does not ask the host again");
+    assert_eq!(n.h.count("PublishConsensusMsg"), 0, "{:?}", n.h.details("PublishConsensusMsg"));
+    assert_eq!(driver_state(&n), before, "the same round, step, lock and valid value");
+}
+
+/// The own proposal of round 0 that arrives while the node is in round 1 (a peer returns it,
+/// with its value read back before it): its value is handed to the host once, and no vote is
+/// cast for a round the node has left.
+#[test]
+fn an_own_proposal_of_a_round_already_left_is_handed_to_the_host_once_and_not_voted() {
+    let first = proposer_with_value(b"V");
+    let me = first.addrs[0];
+    let wal = first.h.wal.clone();
+    drop(first);
+
+    let mut n = Node::at(OWN);
+    n.start_height(OWN);
+    assert_ne!(n.proposer(OWN, 1), me, "round 1 of this height belongs to another seat");
+    n.feed(Input::TimeoutElapsed(Timeout::precommit(Round::new(0))));
+    assert_eq!(n.st.round(), Round::new(1), "the node is in round 1");
+    n.h.clear();
+
+    for input in value_and_proposal_inputs(&wal) {
+        n.feed(input);
+    }
+    let handed = n.h.details("VerifiedProposal");
+    assert_eq!(handed.len(), 1, "{:?}", n.h.kinds());
+    assert!(handed[0].contains(&format!("h={OWN} r=0 ")), "{}", handed[0]);
+    assert!(handed[0].contains(&format!("addr={me}")), "{}", handed[0]);
+    assert_eq!(n.h.count("SignVote"), 0, "no vote for a round the node has left: {:?}", n.h.details("SignVote"));
+    assert_eq!(n.st.round(), Round::new(1));
+
+    n.feed(Input::Proposal(proposal_entry(&wal)));
+    assert_eq!(n.h.count("VerifiedProposal"), 1, "once per round and value: {:?}", n.h.kinds());
+    assert_eq!(n.h.count("SignVote"), 0);
+}
+
+/// WAL entries that hold the value and not its proposal (the WAL ends between the two): nothing
+/// is handed to the host, and nothing is recorded. The value the host builds after the start is
+/// then proposed when the signer gives the signature, and that proposal, signed in this run, is
+/// not handed back; when the signer refuses, nothing is published and nothing is recorded.
+#[test]
+fn a_value_read_back_without_its_proposal_is_not_handed_to_the_host() {
+    let first = proposer_with_value(b"V");
+    let wal = first.h.wal.clone();
+    drop(first);
+    let cut: Vec<WalEntry<HkContext>> =
+        wal.iter().filter(|entry| matches!(entry, WalEntry::ProposedValue(_))).cloned().collect();
+    assert_eq!(entry_kinds(&cut), vec!["value"]);
+    let w_id = HkValue::new(Bytes::copy_from_slice(b"W")).id();
+
+    // The signer gives the signature.
+    {
+        let mut n = replayed(OWN, &cut);
+        assert_eq!(n.h.count("VerifiedProposal"), 0, "{:?}", n.h.kinds());
+        assert_eq!(n.h.count("SignVote"), 0, "a value without its proposal is not voted");
+        assert!(n.st.own_values_handed.is_empty(), "nothing is recorded for a value alone");
+
+        n.feed(own_value(b"W"));
+        let signed = n.h.details("SignProposal");
+        assert_eq!(signed.len(), 1, "{:?}", n.h.kinds());
+        assert!(signed[0].contains(&format!("value={w_id}")), "{}", signed[0]);
+        assert_eq!(n.h.count("VerifiedProposal"), 0, "a proposal signed in this run is not handed back");
+        assert!(n.st.own_values_handed.contains(&(Round::new(0), w_id)));
+    }
+
+    // The signer refuses.
+    {
+        let mut n = replayed(OWN, &cut);
+        n.h.refuse_signing = true;
+        let refused = n.try_feed(own_value(b"W"));
+        assert!(refused.is_ok(), "the refused signature ends its proposal and the input ends without an error: {refused:?}");
+        assert_eq!(n.h.details("SignRefused"), vec![format!("proposal h={OWN} r=0")]);
+        assert_eq!(n.h.count("PublishConsensusMsg"), 0, "nothing is published for it");
+        assert_eq!(n.h.count("VerifiedProposal"), 0, "{:?}", n.h.kinds());
+        assert!(n.st.own_values_handed.is_empty(), "a proposal that is not signed is not recorded");
+    }
+}
+
+/// The record of handed-over values is per height. When the height starts again it is empty:
+/// the own proposal returned by a peer then has no value in the engine and is handed to the
+/// host as any proposal without a value is, with nothing recorded; and the value and proposal
+/// read back in a height that started again are handed over once more.
+/// Caught mutant: keep the record across `State::reset_and_start_height` and the assertions
+/// after each start fail.
+#[test]
+fn a_height_that_starts_again_holds_no_record_of_handed_values() {
+    let first = proposer_with_value(b"V");
+    let me = first.addrs[0];
+    let id = HkValue::new(Bytes::copy_from_slice(b"V")).id();
+    let wal = first.h.wal.clone();
+    drop(first);
+
+    let mut n = replayed(OWN, &wal);
+    assert_eq!(n.h.count("VerifiedProposal"), 1, "{:?}", n.h.kinds());
+    assert_eq!(n.st.own_values_handed.len(), 1);
+    assert!(n.st.own_values_handed.contains(&(Round::new(0), id)));
+
+    // The height starts again.
+    let set = n.set.clone();
+    n.feed(Input::StartHeight(HkHeight::new(OWN), set, true));
+    assert!(n.st.own_values_handed.is_empty(), "a height that starts again holds no record");
+    assert!(
+        n.st.full_proposal_at_round_and_proposer(&HkHeight::new(OWN), Round::new(0), &me).is_none(),
+        "as it holds no proposal and no value"
+    );
+    n.h.clear();
+
+    // The own proposal returned by a peer: no value is held for it.
+    n.feed(Input::Proposal(proposal_entry(&wal)));
+    assert_eq!(n.h.count("VerifiedProposal"), 1, "handed over as a proposal without a value: {:?}", n.h.kinds());
+    assert!(n.st.own_values_handed.is_empty(), "a proposal without a value is not recorded");
+    assert_eq!(n.h.count("SignVote"), 0, "and not voted before its value is held");
+
+    // The height starts once more, and the value and its proposal are read back in order.
+    let set = n.set.clone();
+    n.feed(Input::StartHeight(HkHeight::new(OWN), set, true));
+    n.h.clear();
+    for input in value_and_proposal_inputs(&wal) {
+        n.feed(input);
+    }
+    assert_eq!(n.h.count("VerifiedProposal"), 1, "handed over once more: {:?}", n.h.kinds());
+    assert!(n.st.own_values_handed.contains(&(Round::new(0), id)));
+    assert_eq!(n.st.own_values_handed.len(), 1);
+}
+
+// ---------------------------------------------------------------------------------------------
+// A signature the signer does not give ends only the vote or the proposal it was asked for. The
+// input that led to the request ends without an error, and what follows the request is handled:
+// the later outputs of the same input, the timeouts among them, and the inputs that wait for a
+// height that starts.
+// ---------------------------------------------------------------------------------------------
+
+/// Three inputs wait for a height: the proposal of its round 0, the value of that proposal, and
+/// another seat's prevote. The height starts with a signer that refuses. The value completes
+/// the proposal and asks for this node's prevote, which gets no signature. The start of the
+/// height ends without an error, nothing is published for that prevote, and the input after it
+/// is handled: the other seat's prevote is held by the vote keeper.
+/// Caught mutant: answer `Resume::Continue` with an error in `try_sign_vote` and the start of
+/// the height returns that error, with the other seat's prevote not held.
+#[test]
+fn an_input_goes_on_after_a_signature_that_is_not_given() {
+    const HH: u64 = 42; // round 0 of 42 belongs to another seat
+    let mut n = Node::at(HH - 1);
+    n.start_height(HH - 1);
+    let me = n.addrs[0];
+    let p0 = n.proposer(HH, 0);
+    assert_ne!(p0, me);
+    let other = n.other_member(p0);
+
+    n.feed(Input::Proposal(honest_proposal(HH, Round::new(0), p0, b"V")));
+    n.feed(proposed_value(HH, Round::new(0), p0, b"V"));
+    n.feed(Input::Vote(prevote_for(HH, 0, b"V", other)));
+    assert_eq!(n.queued(), 3, "the proposal, its value and the vote wait for their height");
+    n.h.clear();
+    n.h.refuse_signing = true;
+
+    let set = n.set.clone();
+    let started = n.try_feed(Input::StartHeight(HkHeight::new(HH), set, false));
+    assert!(started.is_ok(), "the height starts without an error: {started:?}");
+    assert_eq!(n.queued(), 0, "the three inputs were taken");
+    assert_eq!(n.h.details("SignRefused"), vec![format!("vote Prevote h={HH} r=0")], "{:?}", n.h.kinds());
+    assert_eq!(n.h.count("PublishConsensusMsg"), 0, "nothing is published for the vote that got no signature");
+    assert!(held(&n, 0, VoteType::Prevote, me).is_empty(), "and no vote of this node is held");
+    assert_eq!(
+        held(&n, 0, VoteType::Prevote, other).len(),
+        1,
+        "the input after it is handled, and the other seat's prevote is held: {:?}",
+        n.h.kinds()
+    );
+}
+
+/// This node is the proposer of the round and its signer refuses the proposal. The input that
+/// brought the value ends without an error. No proposal is recorded, written to the WAL or
+/// published, no vote is asked for it, and the node stays in the propose step. The propose
+/// timeout of the round, which was cancelled when the node's own value arrived
+/// (`apply_driver_input`), is scheduled again right after the request that got no signature.
+/// The round goes on from there: when that timeout ends (the test feeds it, as the engine's
+/// timer does), the node prevotes nil, and the prevote is signed and published.
+/// Caught mutant: answer `Resume::Continue` with an error in `try_sign_proposal` and the first
+/// input returns that error; leave the schedule out of the `Propose` arm (`handle/driver.rs`)
+/// and no propose timeout follows the request.
+#[test]
+fn a_proposal_that_gets_no_signature_ends_only_its_own_output() {
+    let mut n = Node::at(OWN);
+    n.start_height(OWN);
+    let me = n.addrs[0];
+    assert_eq!(n.proposer(OWN, 0), me, "round 0 of this height is this node's own");
+    n.h.clear();
+    n.h.refuse_signing = true;
+
+    let proposed = n.try_feed(own_value(b"V"));
+    assert!(proposed.is_ok(), "the input ends without an error: {proposed:?}");
+    assert_eq!(
+        n.h.details("SignRefused"),
+        vec![format!("proposal h={OWN} r=0")],
+        "the proposal was asked for and nothing after it: {:?}",
+        n.h.kinds()
+    );
+    assert_eq!(n.h.count("PublishConsensusMsg"), 0, "no proposal is published");
+    assert_eq!(entry_kinds(&n.h.wal), vec!["value"], "and none is written to the WAL");
+    assert!(n.st.own_values_handed.is_empty(), "a proposal that is not signed is not recorded");
+    assert!(n.st.driver.step_is_propose(), "the node is in the propose step: {}", driver_state(&n));
+
+    // The propose timeout of the round was cancelled when the value arrived, and it is
+    // scheduled again after the request that got no signature.
+    let cancelled_at = n
+        .h
+        .log
+        .iter()
+        .position(|r| r.kind == "CancelTimeout" && r.detail == "ProposeTimeout(0)")
+        .expect("the propose timeout is cancelled when the node's own value arrives");
+    let refused_at = n.h.log.iter().position(|r| r.kind == "SignRefused").expect("the proposal was asked for");
+    let scheduled_at = n
+        .h
+        .log
+        .iter()
+        .rposition(|r| r.kind == "ScheduleTimeout" && r.detail == "ProposeTimeout(0)")
+        .expect("the propose timeout of the round is scheduled again");
+    assert!(
+        cancelled_at < refused_at && refused_at < scheduled_at,
+        "cancelled, then the request, then scheduled again: {:?}",
+        n.h.log
+    );
+
+    // The round goes on: the propose timeout asks for the node's prevote.
+    n.h.clear();
+    n.h.refuse_signing = false;
+    n.feed(Input::TimeoutElapsed(Timeout::propose(Round::new(0))));
+    let asked = n.h.details("SignVote");
+    assert_eq!(asked.len(), 1, "{:?}", n.h.kinds());
+    assert!(
+        asked[0].starts_with("Prevote") && asked[0].contains(" r=0 ") && asked[0].contains("Nil"),
+        "a prevote for nil in round 0: {}",
+        asked[0]
+    );
+    let published = n.h.details("PublishConsensusMsg");
+    assert_eq!(published.len(), 1, "{published:?}");
+    assert!(published[0].starts_with("vote Prevote"), "{}", published[0]);
+    assert_eq!(held(&n, 0, VoteType::Prevote, me).len(), 1, "the node's prevote is held");
+}
+
+/// One input whose outputs are this node's prevote, its precommit and the precommit timeout.
+/// When the value completes the proposal of the round, the node already holds the other seats'
+/// prevotes for V (a polka) and their three precommits (a precommit quorum of any value: one
+/// for V, two for nil). The signer refuses the prevote and signs the rest. The prevote ends
+/// there and the input goes on: the precommit for V is asked, signed, held and published, and
+/// the precommit timeout is scheduled. The input ends without an error.
+/// Caught mutant: return the error of a signature that is not given from the `Vote` arm
+/// (`handle/driver.rs`) and the input returns it, with no precommit asked and no timeout
+/// scheduled.
+#[test]
+fn the_outputs_after_a_vote_that_gets_no_signature_are_handled() {
+    const HH: u64 = 42; // round 0 of 42 belongs to another seat
+    let mut n = Node::at(HH);
+    n.start_height(HH);
+    let me = n.addrs[0];
+    let p0 = n.proposer(HH, 0);
+    assert_ne!(p0, me);
+    let others: Vec<HkAddress> = n.addrs[1..].to_vec();
+    let precommit_timeouts =
+        |n: &Node| n.h.details("ScheduleTimeout").iter().filter(|d| d.as_str() == "PrecommitTimeout(0)").count();
+
+    // Before the proposal: a polka for V, and the precommits of the three other seats.
+    for a in &others {
+        n.feed(Input::Vote(prevote_for(HH, 0, b"V", *a)));
+    }
+    n.feed(Input::Vote(precommit_for(HH, 0, b"V", others[0])));
+    n.feed(Input::Vote(vote(HH, 0, VoteType::Precommit, others[1], HONEST)));
+    n.feed(Input::Vote(vote(HH, 0, VoteType::Precommit, others[2], HONEST)));
+    assert_eq!(n.h.count("SignVote"), 0, "no vote of this node before the proposal: {:?}", n.h.details("SignVote"));
+    assert!(n.st.driver.step_is_propose(), "{}", driver_state(&n));
+    n.h.clear();
+    n.h.refuse_prevotes = true;
+
+    n.feed(Input::Proposal(honest_proposal(HH, Round::new(0), p0, b"V")));
+    assert_eq!(n.h.count("SignRefused") + n.h.count("SignVote"), 0, "no vote before the value is held");
+    let completed = n.try_feed(proposed_value(HH, Round::new(0), p0, b"V"));
+    assert!(completed.is_ok(), "the input ends without an error: {completed:?}");
+
+    assert_eq!(n.h.details("SignRefused"), vec![format!("vote Prevote h={HH} r=0")], "the prevote got no signature");
+    let signed = n.h.details("SignVote");
+    assert_eq!(signed.len(), 1, "the precommit is asked: {:?}", n.h.kinds());
+    assert!(signed[0].starts_with("Precommit") && signed[0].contains("Val("), "a precommit for V: {}", signed[0]);
+    let effects = n.h.kinds();
+    let refused_at = effects.iter().position(|k| *k == "SignRefused").expect("the prevote was asked");
+    let signed_at = effects.iter().position(|k| *k == "SignVote").expect("the precommit was asked");
+    assert!(refused_at < signed_at, "the precommit is asked after the prevote: {effects:?}");
+
+    let published = n.h.details("PublishConsensusMsg");
+    assert_eq!(published.len(), 1, "the precommit alone is published: {published:?}");
+    assert!(published[0].starts_with("vote Precommit"), "{}", published[0]);
+    assert!(held(&n, 0, VoteType::Prevote, me).is_empty(), "no prevote of this node is held");
+    assert_eq!(held(&n, 0, VoteType::Precommit, me).len(), 1, "its precommit is held");
+    assert!(
+        precommit_timeouts(&n) >= 1,
+        "the precommit timeout is scheduled: {:?}",
+        n.h.details("ScheduleTimeout")
+    );
+    assert_eq!(n.h.count("Decide"), 0, "two precommits for V of four seats decide nothing");
+}
+
+/// This node is the proposer of round 1 and holds a valid value from round 0, so it enters the
+/// round with its re-proposal and without a propose timeout. Its signer refuses the proposal.
+/// The input that brought the node into the round ends without an error, nothing is published
+/// for the proposal, and the propose timeout of round 1 is scheduled after the request. When
+/// that timeout ends, the node prevotes nil, and the prevote is signed and published.
+/// Caught mutant: leave the schedule out of the `Propose` arm (`handle/driver.rs`) and no propose
+/// timeout of round 1 is in the effects.
+#[test]
+fn a_re_proposal_that_gets_no_signature_schedules_the_propose_timeout_of_its_round() {
+    const HH: u64 = 44; // round 0 of 44 belongs to another seat, round 1 to this node
+    let mut n = Node::at(HH);
+    n.start_height(HH);
+    let me = n.addrs[0];
+    let p0 = n.proposer(HH, 0);
+    assert_ne!(p0, me);
+    assert_eq!(n.proposer(HH, 1), me, "round 1 of this height is this node's");
+    let others: Vec<HkAddress> = n.addrs[1..].to_vec();
+
+    n.feed(Input::Proposal(honest_proposal(HH, Round::new(0), p0, b"V")));
+    n.feed(proposed_value(HH, Round::new(0), p0, b"V"));
+    for a in &others {
+        n.feed(Input::Vote(prevote_for(HH, 0, b"V", *a)));
+    }
+    assert_eq!(held(&n, 0, VoteType::Precommit, me).len(), 1, "precommitted V in round 0: V is its valid value");
+
+    n.h.clear();
+    n.h.refuse_signing = true;
+    let entered = n.try_feed(Input::TimeoutElapsed(Timeout::precommit(Round::new(0))));
+    assert!(entered.is_ok(), "the input ends without an error: {entered:?}");
+    assert_eq!(n.st.round(), Round::new(1));
+    assert_eq!(n.h.count("GetValue"), 0, "the node holds a valid value: the host is not asked for one");
+    assert_eq!(n.h.details("SignRefused"), vec![format!("proposal h={HH} r=1")], "{:?}", n.h.kinds());
+    let refused_at = n.h.log.iter().position(|r| r.kind == "SignRefused").expect("the proposal was asked for");
+    assert!(
+        effect_index(&n, refused_at, "ScheduleTimeout", "ProposeTimeout(1)").is_some(),
+        "the propose timeout of round 1 is scheduled after the request: {:?}",
+        n.h.log
+    );
+    assert_eq!(n.h.count("PublishConsensusMsg"), 0, "no proposal is published");
+    assert!(n.st.driver.step_is_propose(), "the node is in the propose step: {}", driver_state(&n));
+
+    n.h.clear();
+    n.h.refuse_signing = false;
+    n.feed(Input::TimeoutElapsed(Timeout::propose(Round::new(1))));
+    let voted = n.h.details("SignVote");
+    assert_eq!(voted.len(), 1, "{:?}", n.h.kinds());
+    assert!(
+        voted[0].starts_with(&format!("Prevote h={HH} r=1 ")) && voted[0].contains("Nil"),
+        "a prevote for nil in round 1: {}",
+        voted[0]
+    );
+    let published = n.h.details("PublishConsensusMsg");
+    assert_eq!(published.len(), 1, "{published:?}");
+    assert!(published[0].starts_with("vote Prevote"), "{}", published[0]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// A vote that got no signature is kept, one prevote and one precommit of the current round at
+// most, and its signature is asked for again at every rebroadcast timeout of the round: the
+// prevote first, then the precommit, each with its own request. The next timeout is scheduled
+// before anything is asked. A kept vote is released once it was signed and published, when its
+// round or height is over, and when its height is decided; a kept prevote that was never signed
+// is released as well once the precommit of its round is signed, because a signer gives the
+// votes of a round in their order. Nothing is written to the WAL for a kept vote. A node that
+// is abstaining asks for nothing.
+// ---------------------------------------------------------------------------------------------
+
+/// The height of the tests below: its rounds 0, 1 and 2 belong to other seats.
+const KEPT: u64 = 42;
+
+/// A node in round 0 of height `KEPT` whose signer gave no signature for the prevote for V that
+/// the proposal of the round asked for. The signer still refuses. The effect log holds the
+/// effects of the input that completed the proposal.
+fn node_with_a_kept_prevote() -> Node {
+    let mut n = Node::at(KEPT);
+    n.start_height(KEPT);
+    let p0 = n.proposer(KEPT, 0);
+    assert_ne!(p0, n.addrs[0], "round 0 of this height belongs to another seat");
+    n.h.refuse_signing = true;
+    n.feed(Input::Proposal(honest_proposal(KEPT, Round::new(0), p0, b"V")));
+    n.h.clear();
+    n.feed(proposed_value(KEPT, Round::new(0), p0, b"V"));
+    n
+}
+
+/// The rebroadcast timeout of `round` ends.
+fn rebroadcast_timeout(round: u32) -> Input<HkContext> {
+    Input::TimeoutElapsed(Timeout::rebroadcast(Round::new(round)))
+}
+
+/// The index of the first effect of this kind and detail at or after index `from`.
+fn effect_index(n: &Node, from: usize, kind: &str, detail: &str) -> Option<usize> {
+    n.h.log
+        .iter()
+        .enumerate()
+        .skip(from)
+        .find(|(_, r)| r.kind == kind && r.detail == detail)
+        .map(|(i, _)| i)
+}
+
+/// How many signatures the node asked its signer for, given or not.
+fn signatures_asked(n: &Node) -> usize {
+    n.h.count("SignVote") + n.h.count("SignProposal") + n.h.count("SignRefused")
+}
+
+/// Feed one input through the real entry point as `Node::try_feed` does, with `answer` in the
+/// place of the recorder: it is given the harness and each effect, and what it returns resumes
+/// the input.
+fn try_feed_through(
+    n: &mut Node,
+    input: Input<HkContext>,
+    mut answer: impl FnMut(&mut Harness, Effect<HkContext>) -> Result<Resume<HkContext>, String>,
+) -> Result<(), Error<HkContext>> {
+    malachitebft_core_consensus::process!(
+        input: input,
+        state: &mut n.st,
+        metrics: &n.m,
+        with: effect => answer(&mut n.h, effect)
+    )
+}
+
+/// The recorder, with a signature check that gives no answer: the step that applies a vote
+/// (`on_vote`) then ends with an error.
+fn without_an_answer_to_verification(
+    h: &mut Harness,
+    effect: Effect<HkContext>,
+) -> Result<Resume<HkContext>, String> {
+    if matches!(effect, Effect::VerifySignature(..)) {
+        rec(&mut h.log, "VerifyUnanswered", String::new());
+        return Err("the verification gives no answer".to_string());
+    }
+    on_effect(h, effect)
+}
+
+/// The signer refuses the prevote that the proposal of the round asks for. The input ends
+/// without an error, nothing is published or written to the WAL for the vote, the vote is kept
+/// as it was handed to the signer, and the rebroadcast timeout of the round is scheduled after
+/// the request. With the signer signing again, that timeout asks for the kept prevote: it is
+/// signed, written to the WAL, published, held once by the vote keeper and remembered for the
+/// rebroadcast, and it is not kept any more. The timeout after that asks for no signature.
+/// Caught mutant: do not keep the vote in the `Vote` arm (`handle/driver.rs`) and the timeout
+/// asks for nothing; leave the schedule out there and no rebroadcast timeout follows the
+/// request; release the vote without publishing it (`handle/rebroadcast_timeout.rs`) and the
+/// `PublishConsensusMsg` count is 0.
+#[test]
+fn a_vote_that_gets_no_signature_is_asked_for_again_at_the_rebroadcast_timeout() {
+    let mut n = node_with_a_kept_prevote();
+    let me = n.addrs[0];
+    let v_id = HkValue::new(Bytes::copy_from_slice(b"V")).id();
+
+    let request = format!("vote Prevote h={KEPT} r=0");
+    assert_eq!(n.h.details("SignRefused"), vec![request.clone()], "{:?}", n.h.kinds());
+    assert_eq!(n.h.count("PublishConsensusMsg"), 0, "nothing is published for it");
+    assert!(held(&n, 0, VoteType::Prevote, me).is_empty(), "and no vote of this node is held");
+    let refused_at = effect_index(&n, 0, "SignRefused", &request).expect("the prevote was asked for");
+    assert!(
+        effect_index(&n, refused_at, "ScheduleTimeout", "RebroadcastTimeout(0)").is_some(),
+        "the rebroadcast timeout of the round is scheduled after the request: {:?}",
+        n.h.log
+    );
+    assert_eq!(
+        n.st.unsigned_prevote,
+        Some(HkVote::new_prevote(HkHeight::new(KEPT), Round::new(0), NilOrVal::Val(v_id), me)),
+        "the prevote is kept as it was handed to the signer"
+    );
+    assert!(n.st.unsigned_precommit.is_none());
+    assert_eq!(entry_kinds(&n.h.wal), vec!["proposal", "value"], "nothing is written to the WAL for a kept vote");
+
+    // The signer signs again: the rebroadcast timeout asks for the kept vote.
+    n.h.clear();
+    n.h.refuse_signing = false;
+    n.feed(rebroadcast_timeout(0));
+    let signed = n.h.details("SignVote");
+    assert_eq!(signed.len(), 1, "{:?}", n.h.kinds());
+    assert!(
+        signed[0].starts_with(&format!("Prevote h={KEPT} r=0 ")) && signed[0].contains("Val("),
+        "the prevote for V: {}",
+        signed[0]
+    );
+    assert_eq!(n.h.details("WalAppend"), vec![format!("h={KEPT} vote")], "the signed vote is written to the WAL");
+    let published = n.h.details("PublishConsensusMsg");
+    assert_eq!(published.len(), 1, "{published:?}");
+    assert!(
+        published[0].starts_with("vote Prevote") && published[0].ends_with(&format!("addr={me}")),
+        "{}",
+        published[0]
+    );
+    let effects = n.h.kinds();
+    let at = |kind: &str| effects.iter().position(|k| *k == kind).unwrap_or_else(|| panic!("no {kind}: {effects:?}"));
+    assert!(
+        at("SignVote") < at("WalAppend") && at("WalAppend") < at("PublishConsensusMsg"),
+        "signed, written, published: {effects:?}"
+    );
+    let mine = held(&n, 0, VoteType::Prevote, me);
+    assert_eq!(mine.len(), 1, "this node's prevote is held once");
+    assert_eq!(mine[0].message.value, NilOrVal::Val(v_id));
+    assert!(n.st.unsigned_prevote.is_none(), "a vote that was signed and published is not kept any more");
+    assert!(n.st.last_signed_prevote.is_some(), "it is remembered for the rebroadcast");
+
+    // The timeout after that publishes the signed vote again and asks for no signature.
+    n.h.clear();
+    n.feed(rebroadcast_timeout(0));
+    assert_eq!(signatures_asked(&n), 0, "{:?}", n.h.kinds());
+    assert_eq!(n.h.count("RepublishVote"), 1, "{:?}", n.h.kinds());
+}
+
+/// Both votes of the round are kept: the prevote, and the precommit that the other seats'
+/// polka asked for. At a rebroadcast timeout the prevote is asked for first. A signer that
+/// gives no signature for the prevote and signs precommits: the precommit is asked for all the
+/// same, at that same timeout, and it is signed, published and held, and the next timeout is
+/// scheduled. With the precommit of the round signed, the prevote, which was never signed, is
+/// let go: a signer that follows a sign record gives no signature for it any more. The next
+/// timeout, with a signer that would sign anything, asks for no signature and publishes the
+/// precommit again.
+/// Caught mutant: ask for the precommit first (`handle/rebroadcast_timeout.rs`) and the order
+/// assertion fails; end the asking at the first request that gets no signature and no
+/// precommit is signed at the first timeout; keep the prevote when the kept precommit is
+/// signed and the next timeout asks for it.
+#[test]
+fn the_unsigned_prevote_is_asked_for_before_the_precommit_and_each_has_its_own_request() {
+    let mut n = node_with_a_kept_prevote();
+    let me = n.addrs[0];
+    let others: Vec<HkAddress> = n.addrs[1..].to_vec();
+    for a in &others {
+        n.feed(Input::Vote(prevote_for(KEPT, 0, b"V", *a)));
+    }
+    assert_eq!(
+        n.h.details("SignRefused"),
+        vec![format!("vote Prevote h={KEPT} r=0"), format!("vote Precommit h={KEPT} r=0")],
+        "the polka asked for the precommit, which got no signature either"
+    );
+    assert!(n.st.unsigned_prevote.is_some() && n.st.unsigned_precommit.is_some(), "both votes are kept");
+
+    // A signer that gives no signature for prevotes and signs precommits.
+    n.h.clear();
+    n.h.refuse_signing = false;
+    n.h.refuse_prevotes = true;
+    n.feed(rebroadcast_timeout(0));
+    assert_eq!(n.h.details("SignRefused"), vec![format!("vote Prevote h={KEPT} r=0")], "the prevote is asked for");
+    let signed = n.h.details("SignVote");
+    assert_eq!(signed.len(), 1, "the precommit is asked for at the same timeout: {:?}", n.h.kinds());
+    assert!(
+        signed[0].starts_with(&format!("Precommit h={KEPT} r=0 ")) && signed[0].contains("Val("),
+        "the precommit for V: {}",
+        signed[0]
+    );
+    let effects = n.h.kinds();
+    let scheduled_at =
+        effect_index(&n, 0, "ScheduleTimeout", "RebroadcastTimeout(0)").expect("the next timeout is scheduled");
+    let refused_at = effects.iter().position(|k| *k == "SignRefused").expect("the prevote was asked for");
+    let signed_at = effects.iter().position(|k| *k == "SignVote").expect("the precommit was asked for");
+    assert!(scheduled_at < refused_at, "the next timeout is scheduled before the first request: {effects:?}");
+    assert!(refused_at < signed_at, "the prevote is asked for before the precommit: {effects:?}");
+    let published = n.h.details("PublishConsensusMsg");
+    assert_eq!(published.len(), 1, "the precommit alone is published: {published:?}");
+    assert!(published[0].starts_with("vote Precommit"), "{}", published[0]);
+    assert_eq!(held(&n, 0, VoteType::Precommit, me).len(), 1, "this node's precommit is held");
+    assert!(held(&n, 0, VoteType::Prevote, me).is_empty(), "no prevote of this node is held");
+    assert!(
+        n.st.unsigned_prevote.is_none(),
+        "the prevote is let go: the precommit of its round is signed"
+    );
+    assert!(n.st.unsigned_precommit.is_none(), "the precommit was signed and published");
+
+    // A signer that would sign anything: the next timeout asks for no signature.
+    n.h.clear();
+    n.h.refuse_prevotes = false;
+    n.feed(rebroadcast_timeout(0));
+    assert_eq!(signatures_asked(&n), 0, "the prevote is not asked for again: {:?}", n.h.kinds());
+    assert_eq!(n.h.count("PublishConsensusMsg"), 0, "{:?}", n.h.kinds());
+    assert_eq!(n.h.count("RepublishVote"), 1, "the signed precommit is published again: {:?}", n.h.kinds());
+    assert!(held(&n, 0, VoteType::Prevote, me).is_empty(), "no prevote of this node is held");
+    assert!(!n.st.has_unsigned_vote(), "no vote is kept any more");
+}
+
+/// The prevote of the round is kept, and the signer still gives no signature for prevotes. The
+/// other seats' prevotes are a polka for V, so the precommit for V is derived between two
+/// rebroadcast timeouts and signed. The kept prevote is not asked for at that point, and with
+/// the precommit of its round signed it is let go. The next timeout, with a signer that would
+/// sign anything, asks for no signature and publishes the precommit again; no prevote of this
+/// node exists for the round.
+/// Caught mutant: leave the prevote kept when a precommit is signed where it is derived
+/// (`handle/driver.rs`, the `Vote` arm) and the assertions after the polka fail.
+#[test]
+fn a_kept_prevote_is_let_go_once_the_precommit_of_its_round_is_signed() {
+    let mut n = node_with_a_kept_prevote();
+    let me = n.addrs[0];
+    let others: Vec<HkAddress> = n.addrs[1..].to_vec();
+    assert!(n.st.unsigned_prevote.is_some(), "the prevote of round 0 is kept");
+
+    // A signer that gives no signature for prevotes and signs precommits.
+    n.h.clear();
+    n.h.refuse_signing = false;
+    n.h.refuse_prevotes = true;
+    for a in &others {
+        n.feed(Input::Vote(prevote_for(KEPT, 0, b"V", *a)));
+    }
+    assert_eq!(
+        n.h.count("SignRefused"),
+        0,
+        "the kept prevote is not asked for between two timeouts: {:?}",
+        n.h.details("SignRefused")
+    );
+    let signed = n.h.details("SignVote");
+    assert_eq!(signed.len(), 1, "the polka asks for the precommit: {:?}", n.h.kinds());
+    assert!(
+        signed[0].starts_with(&format!("Precommit h={KEPT} r=0 ")) && signed[0].contains("Val("),
+        "the precommit for V: {}",
+        signed[0]
+    );
+    assert_eq!(held(&n, 0, VoteType::Precommit, me).len(), 1, "this node's precommit is held");
+    assert!(
+        n.st.unsigned_prevote.is_none(),
+        "the prevote is let go once the precommit of its round is signed"
+    );
+    assert!(!n.st.has_unsigned_vote(), "no vote is kept");
+
+    // A signer that would sign anything: the timeout asks for no signature.
+    n.h.clear();
+    n.h.refuse_prevotes = false;
+    n.feed(rebroadcast_timeout(0));
+    assert_eq!(signatures_asked(&n), 0, "the prevote is not asked for again: {:?}", n.h.kinds());
+    assert_eq!(n.h.count("PublishConsensusMsg"), 0, "{:?}", n.h.kinds());
+    assert_eq!(n.h.count("RepublishVote"), 1, "the signed precommit is published again: {:?}", n.h.kinds());
+    assert!(held(&n, 0, VoteType::Prevote, me).is_empty(), "no prevote of this node is held");
+}
+
+/// The kept prevote is signed at a rebroadcast timeout and completes the polka, so the
+/// precommit follows inside that timeout and is signed. The step that applies the precommit
+/// then ends with an error (its signature check gets no answer), and the timeout returns that
+/// error before the prevote is published. The prevote, which was signed and is held by the vote
+/// keeper, stays kept although the precommit of its round is signed: the next timeout asks for
+/// it again, publishes it and releases it.
+/// Caught mutant: let a kept prevote go that the vote keeper already holds
+/// (`State::release_unsigned_prevote_behind`) and the prevote is not kept after the first
+/// timeout and never published.
+#[test]
+fn a_kept_prevote_that_was_signed_stays_kept_until_it_is_published_whatever_follows_it() {
+    let mut n = node_with_a_kept_prevote();
+    let me = n.addrs[0];
+    let others: Vec<HkAddress> = n.addrs[1..].to_vec();
+    n.feed(Input::Vote(prevote_for(KEPT, 0, b"V", others[0])));
+    n.feed(Input::Vote(prevote_for(KEPT, 0, b"V", others[1])));
+    assert!(n.st.unsigned_prevote.is_some(), "the prevote of round 0 is kept");
+
+    // The signer signs. The check of the precommit's signature gives no answer.
+    n.h.clear();
+    n.h.refuse_signing = false;
+    let ended = try_feed_through(&mut n, rebroadcast_timeout(0), |h, effect| {
+        let of_a_precommit = match &effect {
+            Effect::VerifySignature(msg, ..) => {
+                matches!(&msg.message, ConsensusMsg::Vote(v) if v.typ == VoteType::Precommit)
+            }
+            _ => false,
+        };
+        if of_a_precommit {
+            rec(&mut h.log, "VerifyUnanswered", String::new());
+            return Err("the verification gives no answer".to_string());
+        }
+        on_effect(h, effect)
+    });
+    assert!(ended.is_err(), "the error of the step that applies the precommit is returned");
+    let signed = n.h.details("SignVote");
+    assert_eq!(signed.len(), 2, "the prevote, and the precommit that follows from it: {signed:?}");
+    assert!(signed[0].starts_with(&format!("Prevote h={KEPT} r=0 ")), "{}", signed[0]);
+    assert!(signed[1].starts_with(&format!("Precommit h={KEPT} r=0 ")), "{}", signed[1]);
+    assert_eq!(n.h.count("VerifyUnanswered"), 1, "{:?}", n.h.kinds());
+    assert_eq!(n.h.count("PublishConsensusMsg"), 0, "the prevote was not published yet");
+    assert_eq!(held(&n, 0, VoteType::Prevote, me).len(), 1, "the signed prevote is held by the vote keeper");
+    assert!(
+        n.st.unsigned_prevote.is_some(),
+        "a prevote that was signed and is not published yet stays kept"
+    );
+
+    // The timeout that was scheduled asks for the prevote again and publishes it.
+    n.h.clear();
+    n.feed(rebroadcast_timeout(0));
+    let signed = n.h.details("SignVote");
+    assert_eq!(signed.len(), 1, "{:?}", n.h.kinds());
+    assert!(signed[0].starts_with(&format!("Prevote h={KEPT} r=0 ")), "{}", signed[0]);
+    let published = n.h.details("PublishConsensusMsg");
+    assert_eq!(published.len(), 1, "{published:?}");
+    assert!(
+        published[0].starts_with("vote Prevote") && published[0].ends_with(&format!("addr={me}")),
+        "{}",
+        published[0]
+    );
+    assert_eq!(held(&n, 0, VoteType::Prevote, me).len(), 1, "this node's prevote is held once");
+    assert!(n.st.unsigned_prevote.is_none(), "signed and published: not kept any more");
+}
+
+/// A kept prevote is let go only for a precommit of its own height and round. A node that
+/// signed its precommit of round 0 keeps its prevote of round 1: a precommit of round 0, a
+/// precommit of another height and a prevote let nothing go, and the prevote of round 1 is
+/// asked for at the timeout of round 1 and signed.
+/// Caught mutant: compare the height alone, or the round alone
+/// (`State::release_unsigned_prevote_behind`), and one of the three answers is `true`.
+#[test]
+fn a_kept_prevote_stays_while_no_precommit_of_its_round_is_signed() {
+    let mut n = Node::at(KEPT);
+    n.start_height(KEPT);
+    let me = n.addrs[0];
+    let p0 = n.proposer(KEPT, 0);
+    assert_ne!(p0, me, "round 0 of this height belongs to another seat");
+    assert_ne!(n.proposer(KEPT, 1), me, "and so does round 1");
+    let others: Vec<HkAddress> = n.addrs[1..].to_vec();
+
+    // Round 0: the node prevotes and precommits V, both signed.
+    n.feed(Input::Proposal(honest_proposal(KEPT, Round::new(0), p0, b"V")));
+    n.feed(proposed_value(KEPT, Round::new(0), p0, b"V"));
+    for a in &others {
+        n.feed(Input::Vote(prevote_for(KEPT, 0, b"V", *a)));
+    }
+    assert_eq!(held(&n, 0, VoteType::Precommit, me).len(), 1, "precommitted V in round 0");
+
+    // Round 1: the propose timeout asks for the prevote, and the signer gives none.
+    n.feed(Input::TimeoutElapsed(Timeout::precommit(Round::new(0))));
+    assert_eq!(n.st.round(), Round::new(1), "the node is in round 1");
+    n.h.clear();
+    n.h.refuse_signing = true;
+    n.feed(Input::TimeoutElapsed(Timeout::propose(Round::new(1))));
+    assert_eq!(n.h.details("SignRefused"), vec![format!("vote Prevote h={KEPT} r=1")], "{:?}", n.h.kinds());
+    let kept = n.st.unsigned_prevote.clone().expect("the prevote of round 1 is kept");
+
+    // A precommit of round 0 is no precommit of the kept prevote's round.
+    let of_round_0 = HkVote::new_precommit(HkHeight::new(KEPT), Round::new(0), NilOrVal::Nil, me);
+    assert!(!n.st.release_unsigned_prevote_behind(&of_round_0), "another round");
+    let of_another_height = HkVote::new_precommit(HkHeight::new(KEPT + 1), Round::new(1), NilOrVal::Nil, me);
+    assert!(!n.st.release_unsigned_prevote_behind(&of_another_height), "another height");
+    let a_prevote = HkVote::new_prevote(HkHeight::new(KEPT), Round::new(1), NilOrVal::Nil, me);
+    assert!(!n.st.release_unsigned_prevote_behind(&a_prevote), "a prevote lets no prevote go");
+    assert_eq!(n.st.unsigned_prevote, Some(kept), "the prevote of round 1 is still kept");
+
+    // The timeout of round 1 asks for it, and a signer that signs gives the signature.
+    n.h.clear();
+    n.h.refuse_signing = false;
+    n.feed(rebroadcast_timeout(1));
+    let signed = n.h.details("SignVote");
+    assert_eq!(signed.len(), 1, "{:?}", n.h.kinds());
+    assert!(signed[0].starts_with(&format!("Prevote h={KEPT} r=1 ")), "{}", signed[0]);
+    assert!(n.st.unsigned_prevote.is_none(), "signed and published: not kept any more");
+}
+
+/// The next rebroadcast timeout is scheduled before a kept vote is asked for. The kept prevote
+/// is signed at a timeout, and the step that applies the signed vote ends with an error (its
+/// signature check gets no answer): the timeout returns that error, the schedule of the next
+/// timeout is among its effects, ahead of the request, and the vote, which was not published,
+/// is still kept. The next timeout asks for it again, and it is applied, published and
+/// released.
+/// Caught mutant: schedule the next timeout after the requests (`handle/rebroadcast_timeout.rs`)
+/// and no `ScheduleTimeout` is among the effects of the timeout that ends with the error;
+/// release the kept vote before it is published and the second timeout asks for nothing.
+#[test]
+fn the_next_rebroadcast_timeout_is_scheduled_before_a_kept_vote_is_asked_for() {
+    let mut n = node_with_a_kept_prevote();
+    let me = n.addrs[0];
+    n.h.clear();
+    n.h.refuse_signing = false;
+
+    let ended = try_feed_through(&mut n, rebroadcast_timeout(0), without_an_answer_to_verification);
+    assert!(ended.is_err(), "the error of the step that applies the vote is returned");
+    let effects = n.h.kinds();
+    let scheduled_at =
+        effect_index(&n, 0, "ScheduleTimeout", "RebroadcastTimeout(0)").expect("the next timeout is scheduled");
+    let signed_at = effects.iter().position(|k| *k == "SignVote").expect("the kept vote was asked for");
+    assert!(scheduled_at < signed_at, "scheduled before the request: {effects:?}");
+    assert_eq!(n.h.count("VerifyUnanswered"), 1, "{effects:?}");
+    assert_eq!(n.h.count("PublishConsensusMsg"), 0, "the vote was not published");
+    assert!(held(&n, 0, VoteType::Prevote, me).is_empty(), "nor applied");
+    assert!(n.st.unsigned_prevote.is_some(), "a vote that was not published is still kept");
+
+    // The timeout that was scheduled asks again.
+    n.h.clear();
+    n.feed(rebroadcast_timeout(0));
+    assert_eq!(n.h.count("SignVote"), 1, "{:?}", n.h.kinds());
+    assert_eq!(n.h.count("PublishConsensusMsg"), 1, "{:?}", n.h.kinds());
+    assert_eq!(held(&n, 0, VoteType::Prevote, me).len(), 1, "this node's prevote is held");
+    assert!(n.st.unsigned_prevote.is_none(), "signed and published: not kept any more");
+}
+
+/// A round that starts keeps no vote of the round before it. Both votes of round 0 are kept
+/// when the node leaves the round. In round 1, with the signer signing again, the rebroadcast
+/// timeout asks for no signature, and neither does a timeout of the round that was left.
+/// Caught mutant: do not clear the kept votes in the `NewRound` arm (`handle/driver.rs`) and
+/// the assertion after the round change fails.
+#[test]
+fn an_unsigned_vote_of_a_round_that_was_left_is_not_asked_for_again() {
+    let mut n = node_with_a_kept_prevote();
+    let me = n.addrs[0];
+    let others: Vec<HkAddress> = n.addrs[1..].to_vec();
+    for a in &others {
+        n.feed(Input::Vote(prevote_for(KEPT, 0, b"V", *a)));
+    }
+    assert!(n.st.unsigned_prevote.is_some() && n.st.unsigned_precommit.is_some(), "both votes of round 0 are kept");
+
+    n.feed(Input::TimeoutElapsed(Timeout::precommit(Round::new(0))));
+    assert_eq!(n.st.round(), Round::new(1), "the node is in round 1");
+    assert_ne!(n.proposer(KEPT, 1), me, "round 1 of this height belongs to another seat");
+    assert!(!n.st.has_unsigned_vote(), "a round that starts keeps no vote of the round before it");
+
+    n.h.clear();
+    n.h.refuse_signing = false;
+    n.feed(rebroadcast_timeout(1));
+    assert_eq!(signatures_asked(&n), 0, "the timeout of round 1 asks for no signature: {:?}", n.h.kinds());
+    n.feed(rebroadcast_timeout(0));
+    assert_eq!(signatures_asked(&n), 0, "nor does a timeout of the round that was left: {:?}", n.h.kinds());
+    assert_eq!(n.h.count("PublishConsensusMsg"), 0, "{:?}", n.h.kinds());
+}
+
+/// The kept prevote is the one vote missing for a polka: two other seats have prevoted V. At
+/// the rebroadcast timeout the prevote is signed and applied, the polka is complete, and the
+/// precommit for V follows inside that same timeout: asked for once, signed and published.
+/// Both votes are held once, none is kept, and the timeout after that asks for no signature.
+#[test]
+fn a_kept_prevote_signed_at_a_rebroadcast_timeout_completes_the_polka_and_the_precommit_follows_once() {
+    let mut n = node_with_a_kept_prevote();
+    let me = n.addrs[0];
+    let others: Vec<HkAddress> = n.addrs[1..].to_vec();
+    n.feed(Input::Vote(prevote_for(KEPT, 0, b"V", others[0])));
+    n.feed(Input::Vote(prevote_for(KEPT, 0, b"V", others[1])));
+    assert_eq!(n.h.count("SignRefused"), 1, "two prevotes of four are no polka: {:?}", n.h.details("SignRefused"));
+    assert!(n.st.driver.step_is_prevote(), "{}", driver_state(&n));
+
+    n.h.clear();
+    n.h.refuse_signing = false;
+    n.feed(rebroadcast_timeout(0));
+    let signed = n.h.details("SignVote");
+    assert_eq!(signed.len(), 2, "the prevote, and the precommit that follows from it: {signed:?}");
+    assert!(signed[0].starts_with(&format!("Prevote h={KEPT} r=0 ")), "{}", signed[0]);
+    assert!(
+        signed[1].starts_with(&format!("Precommit h={KEPT} r=0 ")) && signed[1].contains("Val("),
+        "the precommit for V: {}",
+        signed[1]
+    );
+    let published = n.h.details("PublishConsensusMsg");
+    assert_eq!(published.len(), 2, "{published:?}");
+    assert_eq!(published.iter().filter(|d| d.starts_with("vote Prevote")).count(), 1, "{published:?}");
+    assert_eq!(published.iter().filter(|d| d.starts_with("vote Precommit")).count(), 1, "{published:?}");
+    assert_eq!(held(&n, 0, VoteType::Prevote, me).len(), 1, "this node's prevote is held once");
+    assert_eq!(held(&n, 0, VoteType::Precommit, me).len(), 1, "its precommit is held once");
+    assert!(n.st.driver.step_is_precommit(), "{}", driver_state(&n));
+    assert!(!n.st.has_unsigned_vote(), "no vote is kept");
+
+    n.h.clear();
+    n.feed(rebroadcast_timeout(0));
+    assert_eq!(signatures_asked(&n), 0, "{:?}", n.h.kinds());
+    assert_eq!(n.h.count("RepublishVote"), 2, "both signed votes are published again: {:?}", n.h.kinds());
+}
+
+/// The height is decided by the three other seats while both votes of this node are kept. A
+/// rebroadcast timeout after the decision and before the next height asks for no signature,
+/// although the signer signs again: a decided height owes no vote, and the kept votes are
+/// released. The timeout still schedules the next one.
+/// Caught mutant: ask for a kept vote in the commit step (`handle/rebroadcast_timeout.rs`) and
+/// two signatures are asked for.
+#[test]
+fn a_rebroadcast_timeout_after_the_decision_asks_for_no_signature() {
+    let mut n = node_with_a_kept_prevote();
+    let others: Vec<HkAddress> = n.addrs[1..].to_vec();
+    for a in &others {
+        n.feed(Input::Vote(prevote_for(KEPT, 0, b"V", *a)));
+    }
+    for a in &others {
+        n.feed(Input::Vote(precommit_for(KEPT, 0, b"V", *a)));
+    }
+    assert_eq!(n.h.count("Decide"), 1, "the node decides with the three other seats: {:?}", n.h.kinds());
+    assert!(n.st.driver.step_is_commit(), "{}", driver_state(&n));
+    assert!(
+        n.st.unsigned_prevote.is_some() && n.st.unsigned_precommit.is_some(),
+        "both votes were kept when the height was decided"
+    );
+
+    n.h.clear();
+    n.h.refuse_signing = false;
+    n.feed(rebroadcast_timeout(0));
+    assert_eq!(signatures_asked(&n), 0, "{:?}", n.h.kinds());
+    assert_eq!(n.h.count("PublishConsensusMsg"), 0, "{:?}", n.h.kinds());
+    assert!(!n.st.has_unsigned_vote(), "a decided height owes no vote");
+    assert!(
+        effect_index(&n, 0, "ScheduleTimeout", "RebroadcastTimeout(0)").is_some(),
+        "the next timeout is scheduled: {:?}",
+        n.h.log
+    );
+}
+
+/// Nothing is written to the WAL for a kept vote: the first run, whose signer refused the
+/// prevote, wrote the proposal and its value. A new node with a signer that signs reads those
+/// entries back, derives the prevote again, and signs and publishes it once.
+#[test]
+fn a_vote_kept_in_one_run_is_signed_when_the_log_is_read_back() {
+    let first = node_with_a_kept_prevote();
+    let me = first.addrs[0];
+    let wal = first.h.wal.clone();
+    assert_eq!(entry_kinds(&wal), vec!["proposal", "value"], "the first run wrote nothing for the vote it kept");
+    drop(first);
+
+    let n = replayed(KEPT, &wal);
+    assert_eq!(n.addrs[0], me, "the same seat");
+    let signed = n.h.details("SignVote");
+    assert_eq!(signed.len(), 1, "{:?}", n.h.kinds());
+    assert!(
+        signed[0].starts_with(&format!("Prevote h={KEPT} r=0 ")) && signed[0].contains("Val("),
+        "the prevote for V: {}",
+        signed[0]
+    );
+    let published = n.h.details("PublishConsensusMsg");
+    assert_eq!(published.len(), 1, "{published:?}");
+    assert!(published[0].starts_with("vote Prevote"), "{}", published[0]);
+    assert_eq!(held(&n, 0, VoteType::Prevote, me).len(), 1, "this node's prevote is held once");
+}
+
+/// A node that is abstaining asks for no signature at a rebroadcast timeout: the prevote is
+/// kept, then two of the four seats vouch for a height far above this node's, and the timeout,
+/// with a signer that signs, asks for nothing. The vote stays kept and the timeouts go on.
+/// Caught mutant: drop the abstain condition from the asking (`handle/rebroadcast_timeout.rs`)
+/// and the prevote is signed.
+#[test]
+fn while_abstaining_a_rebroadcast_timeout_asks_for_no_signature() {
+    let mut n = node_with_a_kept_prevote();
+    let (a, b) = (n.addrs[1], n.addrs[2]);
+    n.feed(Input::Vote(honest_vote(CLAIM, a)));
+    n.feed(Input::Vote(honest_vote(CLAIM, b)));
+    assert!(n.st.should_abstain(), "two of four seats vouch for a height {GAP} or more above this node's");
+
+    n.h.clear();
+    n.h.refuse_signing = false;
+    n.feed(rebroadcast_timeout(0));
+    assert_eq!(signatures_asked(&n), 0, "{:?}", n.h.kinds());
+    assert_eq!(n.h.count("PublishConsensusMsg"), 0, "{:?}", n.h.kinds());
+    assert!(n.st.unsigned_prevote.is_some(), "the vote stays kept");
+    assert!(
+        effect_index(&n, 0, "ScheduleTimeout", "RebroadcastTimeout(0)").is_some(),
+        "the next timeout is scheduled: {:?}",
+        n.h.log
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// A log that is read back with an entry missing, under a signer that follows the seat's sign
+// record (`hk_consensus::SignRecord`, read from its file as a new process reads it). The record
+// decides for every request: what the new node asks for is the message the record holds at
+// that place, or it is not signed.
+// ---------------------------------------------------------------------------------------------
+
+/// The recorder with a signer that asks `record` first, as the node's signing provider does
+/// (`hk-consensus` `provider.rs`, `sign_once`): the place of a vote is its round and step, a
+/// precommit for a value is a lock, and the message is named by the fields its sign-bytes are
+/// built from. A request the record allows is recorded as `SignNew` (a new place) or
+/// `SignAgain` (the message the record holds at that place) and then signed by the recorder; a
+/// request it does not allow is recorded as `SignRefused` with the record's reason and gets no
+/// signature.
+fn sign_as_the_record_allows(
+    h: &mut Harness,
+    record: &hk_consensus::SignRecord,
+    effect: Effect<HkContext>,
+) -> Result<Resume<HkContext>, String> {
+    use hk_consensus::sign_record::{item_digest, Allowed, Step};
+
+    let request = match &effect {
+        Effect::SignVote(vote, _) => {
+            let (step, lock) = match vote.typ {
+                VoteType::Prevote => (Step::Prevote, false),
+                VoteType::Precommit => (Step::Precommit, matches!(vote.value, NilOrVal::Val(_))),
+            };
+            let bytes = vote.to_sign_bytes();
+            Some((
+                vote.height.as_u64(),
+                vote.round.as_i64(),
+                step,
+                lock,
+                item_digest(1, &[&bytes[..]]),
+                format!("vote {:?} h={} r={}", vote.typ, vote.height, vote.round),
+            ))
+        }
+        Effect::SignProposal(p, _) => Some((
+            p.height.as_u64(),
+            p.round.as_i64(),
+            Step::Proposal,
+            false,
+            item_digest(
+                0,
+                &[
+                    &p.height.as_u64().to_le_bytes()[..],
+                    &p.round.as_i64().to_le_bytes()[..],
+                    &p.pol_round.as_i64().to_le_bytes()[..],
+                    &p.value.id().as_bytes()[..],
+                    &(p.value.txs.len() as u64).to_le_bytes()[..],
+                    &p.validator_address.as_bytes()[..],
+                ],
+            ),
+            format!("proposal h={} r={}", p.height, p.round),
+        )),
+        _ => None,
+    };
+
+    if let Some((height, round, step, lock, digest, what)) = request {
+        let Ok(round) = u32::try_from(round) else {
+            rec(&mut h.log, "SignRefused", format!("{what}: it names no round"));
+            return Err("a message that names no round is not signed".to_string());
+        };
+        match record.admit(height, round, step, lock, digest) {
+            Ok(Allowed::New) => rec(&mut h.log, "SignNew", what),
+            Ok(Allowed::Again) => rec(&mut h.log, "SignAgain", what),
+            Err(refusal) => {
+                rec(&mut h.log, "SignRefused", format!("{what}: {refusal:?}"));
+                return Err(format!("the sign record does not allow it: {refusal}"));
+            }
+        }
+    }
+
+    on_effect(h, effect)
+}
+
+/// One run of a height under the seat's sign record: the node prevotes and precommits V in
+/// round 0 (the precommit is a lock in the record), moves to round 1, and prevotes and
+/// precommits nil there. Four places are in the record's file. A new process opens that file
+/// and reads the log back with ONE entry in its middle missing: the value of the proposal. It
+/// cannot derive the votes of round 0 again, so the lock the record holds is not rebuilt.
+///
+/// Every signature the new node asks for is then either the message the record holds at that
+/// place (the two votes of round 1, signed again) or is not given (the votes of round 2, past
+/// the end of the log, which would be new places): no new place is taken at the height. A
+/// rebroadcast timeout asks for the two kept votes of round 2 again, and the record's answer
+/// is the same.
+/// Caught mutant: let `sign_as_the_record_allows` sign without asking the record and the `SignNew`
+/// and `stands_at` assertions of the second run fail.
+#[test]
+fn a_log_read_back_with_an_entry_missing_takes_no_new_place_beside_a_recorded_lock() {
+    let dir = std::env::temp_dir().join(format!("hk_r8_claims_sign_record_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a scratch folder");
+    let path = dir.join("sign_record.bin");
+    let seat = hk_consensus::sign_record::seat_id(&[1u8; 32], b"seat");
+    let open = || hk_consensus::SignRecord::open(path.clone(), seat).expect("the record opens");
+
+    // The first run.
+    let record = open();
+    let mut n = Node::at(KEPT);
+    n.start_height(KEPT);
+    let me = n.addrs[0];
+    let p0 = n.proposer(KEPT, 0);
+    assert_ne!(p0, me, "round 0 of this height belongs to another seat");
+    let others: Vec<HkAddress> = n.addrs[1..].to_vec();
+    let mut inputs = vec![
+        Input::Proposal(honest_proposal(KEPT, Round::new(0), p0, b"V")),
+        proposed_value(KEPT, Round::new(0), p0, b"V"),
+    ];
+    inputs.extend(others.iter().map(|a| Input::Vote(prevote_for(KEPT, 0, b"V", *a))));
+    inputs.push(Input::TimeoutElapsed(Timeout::precommit(Round::new(0))));
+    inputs.push(Input::TimeoutElapsed(Timeout::propose(Round::new(1))));
+    inputs.push(Input::TimeoutElapsed(Timeout::prevote(Round::new(1))));
+    for input in inputs {
+        try_feed_through(&mut n, input, |h, effect| sign_as_the_record_allows(h, &record, effect))
+            .unwrap_or_else(|e| panic!("the first run: {e}"));
+    }
+    let places = vec![
+        format!("vote Prevote h={KEPT} r=0"),
+        format!("vote Precommit h={KEPT} r=0"),
+        format!("vote Prevote h={KEPT} r=1"),
+        format!("vote Precommit h={KEPT} r=1"),
+    ];
+    assert_eq!(n.h.details("SignNew"), places, "the four votes of the first run, each a new place");
+    assert_eq!(n.h.count("SignAgain") + n.h.count("SignRefused"), 0, "{:?}", n.h.kinds());
+    assert!(driver_state(&n).contains("locked=Some("), "the first run locked on V: {}", driver_state(&n));
+    assert_eq!(record.stands_at(), (KEPT, 4), "the record holds the four places");
+    let wal = n.h.wal.clone();
+    drop(n);
+    drop(record);
+
+    // A new process: the record is read from its file, and the log is read back without the
+    // value entry (the second of its entries).
+    let kinds = entry_kinds(&wal);
+    assert_eq!(kinds[..2].to_vec(), vec!["proposal", "value"], "{kinds:?}");
+    assert!(kinds.len() > 2, "the value entry is in the middle of the log: {kinds:?}");
+    let mut with_a_hole = wal.clone();
+    with_a_hole.remove(1);
+
+    let record = open();
+    assert_eq!(record.stands_at(), (KEPT, 4), "the record read from its file holds the places of the whole run");
+    let mut n = Node::at(KEPT);
+    n.start_height(KEPT);
+    for input in replay_inputs(&with_a_hole) {
+        try_feed_through(&mut n, input, |h, effect| sign_as_the_record_allows(h, &record, effect))
+            .unwrap_or_else(|e| panic!("the log is read back without error: {e}"));
+    }
+    assert_eq!(n.st.round(), Round::new(1), "the node is in round 1, where the log ends");
+    assert!(
+        driver_state(&n).contains("locked=None"),
+        "without the value the lock of round 0 is not rebuilt: {}",
+        driver_state(&n)
+    );
+    assert_eq!(
+        n.h.details("SignAgain"),
+        places[2..].to_vec(),
+        "the votes of round 1 are the messages the record holds at their places"
+    );
+    assert_eq!(n.h.count("SignNew"), 0, "no new place while the log is read back: {:?}", n.h.details("SignNew"));
+    assert_eq!(n.h.count("SignRefused"), 0, "{:?}", n.h.details("SignRefused"));
+    assert_eq!(record.stands_at(), (KEPT, 4));
+
+    // Past the end of the log: round 2 would take new places.
+    n.h.clear();
+    for timeout in [
+        Timeout::precommit(Round::new(1)),
+        Timeout::propose(Round::new(2)),
+        Timeout::prevote(Round::new(2)),
+    ] {
+        try_feed_through(&mut n, Input::TimeoutElapsed(timeout), |h, effect| {
+            sign_as_the_record_allows(h, &record, effect)
+        })
+        .unwrap_or_else(|e| panic!("round 2: {e}"));
+    }
+    assert_eq!(n.st.round(), Round::new(2), "the node is in round 2");
+    let not_given = vec![
+        format!("vote Prevote h={KEPT} r=2: LockNotRebuilt"),
+        format!("vote Precommit h={KEPT} r=2: LockNotRebuilt"),
+    ];
+    assert_eq!(n.h.details("SignRefused"), not_given, "the votes of round 2 get no signature");
+    assert_eq!(n.h.count("SignNew") + n.h.count("SignAgain"), 0, "{:?}", n.h.kinds());
+    assert_eq!(n.h.count("PublishConsensusMsg"), 0, "nothing is published for them");
+
+    // A rebroadcast timeout asks for the two votes again: the record's answer is the same.
+    n.h.clear();
+    try_feed_through(&mut n, rebroadcast_timeout(2), |h, effect| sign_as_the_record_allows(h, &record, effect))
+        .unwrap_or_else(|e| panic!("the rebroadcast timeout: {e}"));
+    assert_eq!(n.h.details("SignRefused"), not_given, "both kept votes are asked for again and get no signature");
+    assert_eq!(n.h.count("SignNew") + n.h.count("SignAgain"), 0, "{:?}", n.h.kinds());
+    assert_eq!(n.h.count("PublishConsensusMsg"), 0, "{:?}", n.h.kinds());
+    assert_eq!(record.stands_at(), (KEPT, 4), "no new place was taken at the height");
+
+    drop(n);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A seat under its sign record whose prevote of the round got no signature (one request that
+/// its signer left without an answer) and whose precommit is derived and signed before the
+/// next rebroadcast timeout. The record then holds the precommit's place, and the place of the
+/// prevote lies below it: the record gives that place to no request. The node lets the prevote
+/// go when the precommit is signed, so the rebroadcast timeout asks the record for nothing and
+/// publishes the precommit again.
+/// Caught mutant: keep the prevote when the precommit is signed (`handle/driver.rs`, the `Vote`
+/// arm) and the timeout asks the record for it, which answers `BelowLastPlace`.
+#[test]
+fn under_the_sign_record_a_prevote_below_a_signed_precommit_is_not_asked_for_again() {
+    use hk_consensus::sign_record::{item_digest, Refusal, Step};
+
+    let dir = std::env::temp_dir().join(format!("hk_r8_claims_prevote_below_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a scratch folder");
+    let path = dir.join("sign_record.bin");
+    let seat = hk_consensus::sign_record::seat_id(&[1u8; 32], b"seat");
+    let record = hk_consensus::SignRecord::open(path, seat).expect("the record opens");
+
+    let mut n = Node::at(KEPT);
+    n.start_height(KEPT);
+    let me = n.addrs[0];
+    let p0 = n.proposer(KEPT, 0);
+    assert_ne!(p0, me, "round 0 of this height belongs to another seat");
+    let others: Vec<HkAddress> = n.addrs[1..].to_vec();
+
+    // The proposal of round 0 asks for the prevote, and that one request gets no answer: the
+    // record is not asked, and the vote is kept.
+    n.feed(Input::Proposal(honest_proposal(KEPT, Round::new(0), p0, b"V")));
+    try_feed_through(&mut n, proposed_value(KEPT, Round::new(0), p0, b"V"), |h, effect| {
+        if matches!(effect, Effect::SignVote(..)) {
+            rec(&mut h.log, "SignUnanswered", String::new());
+            return Err("the signer gives no answer".to_string());
+        }
+        sign_as_the_record_allows(h, &record, effect)
+    })
+    .unwrap_or_else(|e| panic!("the value of the proposal: {e}"));
+    assert_eq!(n.h.count("SignUnanswered"), 1, "{:?}", n.h.kinds());
+    let kept = n.st.unsigned_prevote.clone().expect("the prevote of round 0 is kept");
+
+    // The other seats' polka: the precommit is derived and takes a new place in the record.
+    n.h.clear();
+    for a in &others {
+        try_feed_through(&mut n, Input::Vote(prevote_for(KEPT, 0, b"V", *a)), |h, effect| {
+            sign_as_the_record_allows(h, &record, effect)
+        })
+        .unwrap_or_else(|e| panic!("a prevote of another seat: {e}"));
+    }
+    assert_eq!(n.h.details("SignNew"), vec![format!("vote Precommit h={KEPT} r=0")], "{:?}", n.h.kinds());
+    assert_eq!(n.h.count("SignAgain") + n.h.count("SignRefused"), 0, "{:?}", n.h.kinds());
+    assert_eq!(record.stands_at(), (KEPT, 1), "the record holds the precommit's place");
+    assert!(n.st.unsigned_prevote.is_none(), "the prevote is let go when the precommit is signed");
+
+    // The rebroadcast timeout asks the record for nothing.
+    n.h.clear();
+    try_feed_through(&mut n, rebroadcast_timeout(0), |h, effect| sign_as_the_record_allows(h, &record, effect))
+        .unwrap_or_else(|e| panic!("the rebroadcast timeout: {e}"));
+    assert_eq!(
+        n.h.count("SignNew") + n.h.count("SignAgain") + n.h.count("SignRefused"),
+        0,
+        "no signature is asked for: {:?}",
+        n.h.kinds()
+    );
+    assert_eq!(n.h.count("RepublishVote"), 1, "the signed precommit is published again: {:?}", n.h.kinds());
+    assert_eq!(record.stands_at(), (KEPT, 1));
+
+    // What the record answers for the prevote that was let go: its place lies below a place
+    // that is taken.
+    let bytes = kept.to_sign_bytes();
+    assert_eq!(
+        record.admit(KEPT, 0, Step::Prevote, false, item_digest(1, &[&bytes[..]])),
+        Err(Refusal::BelowLastPlace),
+        "the record gives no signature for a prevote below the precommit of its round"
+    );
+
+    drop(n);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A round certificate does not take the rebroadcast timeout from a node that keeps a vote
+/// without a signature: that timeout is what asks the signer for the vote again. A node that
+/// keeps no such vote has the timeout of the certificate's round cancelled, as before.
+/// Caught mutant: cancel whatever the node keeps (`handle/liveness.rs`, `on_round_certificate`)
+/// and the first node shows the cancel; never cancel and the second node shows none.
+#[test]
+fn a_round_certificate_leaves_the_rebroadcast_timeout_to_a_node_that_keeps_an_unsigned_vote() {
+    let rebroadcast = format!("{}", Timeout::rebroadcast(Round::new(0)));
+    let precommits_of = |n: &Node| {
+        [
+            vote(KEPT, 0, VoteType::Precommit, n.addrs[1], HONEST),
+            vote(KEPT, 0, VoteType::Precommit, n.addrs[2], HONEST),
+            vote(KEPT, 0, VoteType::Precommit, n.addrs[3], HONEST),
+        ]
+    };
+
+    // A node that keeps its prevote of round 0 without a signature. The node ends with this
+    // block: the harness runs one node at a time.
+    {
+        let mut n = node_with_a_kept_prevote();
+        assert!(n.st.has_unsigned_vote(), "the prevote that got no signature is kept");
+        let precommits = precommits_of(&n);
+        n.h.clear();
+        n.feed(round_cert(KEPT, 0, RoundCertificateType::Precommit, &precommits));
+        assert_eq!(n.h.details("VerifyRoundCertificate"), vec!["ok".to_string()]);
+        assert!(n.st.has_unsigned_vote(), "the certificate's nil precommits decide nothing: the vote is still kept");
+        assert!(
+            effect_index(&n, 0, "CancelTimeout", &rebroadcast).is_none(),
+            "the rebroadcast timeout stays with a node that keeps an unsigned vote: {:?}",
+            n.h.kinds()
+        );
+    }
+
+    // The same certificate for a node of the same height that keeps no vote.
+    let mut m = Node::at(KEPT);
+    m.start_height(KEPT);
+    assert!(!m.st.has_unsigned_vote());
+    let precommits = precommits_of(&m);
+    m.h.clear();
+    m.feed(round_cert(KEPT, 0, RoundCertificateType::Precommit, &precommits));
+    assert_eq!(m.h.details("VerifyRoundCertificate"), vec!["ok".to_string()]);
+    assert!(
+        effect_index(&m, 0, "CancelTimeout", &rebroadcast).is_some(),
+        "without a kept vote the certificate cancels the rebroadcast timeout of its round: {:?}",
+        m.h.kinds()
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// A proposal is written to the log when the keeper of full proposals takes it, and only then:
+// the log holds one entry for each proposal the proposal handler stored. A proposal the keeper
+// already holds for the same height, round and value id is not written again, whatever its
+// signature or its proof-of-lock round, and the handler does everything else for it as for the
+// first delivery. A proposal for another value of the same round is an entry of its own, in
+// the keeper and in the log.
+// ---------------------------------------------------------------------------------------------
+
+/// The effects the recorder holds, in order, each with its detail.
+fn effects_with_details(n: &Node) -> Vec<(&'static str, String)> {
+    n.h.log.iter().map(|r| (r.kind, r.detail.clone())).collect()
+}
+
+/// The proposals the node has asked its log to hold since it was built, in order.
+fn proposals_written(n: &Node) -> Vec<SignedProposal<HkContext>> {
+    n.h.wal
+        .iter()
+        .filter_map(|entry| match entry {
+            WalEntry::ConsensusMsg(SignedConsensusMsg::Proposal(p)) => Some(p.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The same proposal under another valid signature of its proposer (another one-time leaf);
+/// `k` picks which one.
+fn proposal_signed_again(p: &SignedProposal<HkContext>, k: u64) -> SignedProposal<HkContext> {
+    SignedMessage::new(p.message.clone(), signed_sig(u64::MAX - k))
+}
+
+/// The same proposal delivered twice while its value is not held. The first delivery is
+/// verified, written to the log and handed to the host. The second is verified and handed to
+/// the host, in that order and with the same details, and asks the log for nothing. A copy
+/// under another signature of the proposer is handled as the second delivery is, and the log
+/// holds the first copy.
+#[test]
+fn a_proposal_delivered_twice_is_written_to_the_log_once() {
+    let mut n = Node::at(H);
+    n.start_height(H);
+    n.h.clear();
+    let p = n.proposer(H, 0);
+    assert_ne!(p, n.addrs[0], "round 0 of this height belongs to another seat");
+    let signed = honest_proposal(H, Round::new(0), p, b"batch");
+
+    n.feed(Input::Proposal(signed.clone()));
+    assert_eq!(n.h.kinds(), vec!["VerifySignature", "WalAppend", "VerifiedProposal"]);
+    assert_eq!(n.h.details("WalAppend"), vec![format!("h={H} proposal")]);
+    let without_the_entry: Vec<(&'static str, String)> =
+        effects_with_details(&n).into_iter().filter(|(kind, _)| *kind != "WalAppend").collect();
+
+    // The second delivery: every effect of the first one but the entry for the log.
+    n.h.clear();
+    n.feed(Input::Proposal(signed.clone()));
+    assert_eq!(
+        effects_with_details(&n),
+        without_the_entry,
+        "the second delivery is verified and handed to the host as the first was, and writes nothing"
+    );
+
+    // The same proposal under another signature.
+    n.h.clear();
+    n.feed(Input::Proposal(proposal_signed_again(&signed, 1)));
+    assert_eq!(
+        n.h.kinds(),
+        vec!["VerifySignature", "VerifiedProposal"],
+        "a copy signed again is verified and handed over, and writes nothing"
+    );
+
+    let written = proposals_written(&n);
+    assert_eq!(written.len(), 1, "the log holds the proposal once");
+    assert_eq!(written[0].signature, signed.signature, "the copy that was stored");
+    assert_eq!(n.h.count("SignVote"), 0, "no vote before the value is held");
+}
+
+/// The same proposal delivered again once its value is held and the node has prevoted it. The
+/// delivery is verified and given to the driver as the first one was; a proposal in the
+/// prevote step is no transition there, so nothing else is asked for: the host is not asked,
+/// no vote follows, and the log is asked for nothing.
+#[test]
+fn a_proposal_delivered_again_after_its_value_asks_the_log_for_nothing() {
+    let mut n = Node::at(H);
+    n.start_height(H);
+    let p = n.proposer(H, 0);
+    let signed = honest_proposal(H, Round::new(0), p, b"batch");
+
+    n.feed(Input::Proposal(signed.clone()));
+    n.feed(proposed_value(H, Round::new(0), p, b"batch"));
+    assert_eq!(n.h.count("SignVote"), 1, "the node prevotes the full proposal: {:?}", n.h.kinds());
+    assert!(n.st.driver.step_is_prevote(), "{}", driver_state(&n));
+    assert_eq!(proposals_written(&n).len(), 1, "{:?}", entry_kinds(&n.h.wal));
+    let before = driver_state(&n);
+    let written = n.h.wal.len();
+    n.h.clear();
+
+    n.feed(Input::Proposal(signed));
+    assert_eq!(n.h.kinds(), vec!["VerifySignature"], "verified, and nothing else is asked for");
+    assert_eq!(n.h.wal.len(), written, "nothing is written to the log");
+    assert_eq!(driver_state(&n), before, "the same round, step, lock and valid value");
+}
+
+/// A proposer that signs two values for one round. Each proposal is an entry of its own in the
+/// keeper, each is written to the log, in the order of delivery, and each is handed to the
+/// host. Delivered again, each is verified and handed to the host again, and neither is
+/// written again.
+#[test]
+fn proposals_for_two_values_of_one_round_are_each_written_to_the_log_once() {
+    let mut n = Node::at(H);
+    n.start_height(H);
+    n.h.clear();
+    let p = n.proposer(H, 0);
+    let one = honest_proposal(H, Round::new(0), p, b"one");
+    let two = honest_proposal(H, Round::new(0), p, b"two");
+    let ids = vec![one.message.value.id(), two.message.value.id()];
+    assert_ne!(ids[0], ids[1], "two different values");
+
+    n.feed(Input::Proposal(one.clone()));
+    n.feed(Input::Proposal(two.clone()));
+    assert_eq!(
+        n.h.details("WalAppend"),
+        vec![format!("h={H} proposal"), format!("h={H} proposal")],
+        "each of the two is written"
+    );
+    let written: Vec<_> = proposals_written(&n).iter().map(|p| p.message.value.id()).collect();
+    assert_eq!(written, ids, "in the order they were delivered");
+    assert_eq!(n.h.count("VerifiedProposal"), 2, "{:?}", n.h.kinds());
+
+    n.h.clear();
+    n.feed(Input::Proposal(two));
+    n.feed(Input::Proposal(one));
+    assert_eq!(
+        n.h.kinds(),
+        vec!["VerifySignature", "VerifiedProposal", "VerifySignature", "VerifiedProposal"],
+        "each is verified and handed to the host again, and neither is written again"
+    );
+    assert_eq!(proposals_written(&n).len(), 2, "the log holds each of the two once");
+}
+
+/// Two proposals of one round for the same value that differ in their proof-of-lock round. The
+/// keeper holds one proposal for a height, round and value id: it keeps the first and drops
+/// the second. So the log holds the first and is asked for nothing by the second, which is
+/// verified and handed to the host as every delivery is; and when the value arrives, the full
+/// proposal is the first copy.
+#[test]
+fn a_proposal_that_differs_only_in_its_pol_round_is_not_a_second_entry() {
+    const HH: u64 = 42; // rounds 0 and 1 of 42 both belong to other seats
+    let mut n = Node::at(HH);
+    n.start_height(HH);
+    n.feed(Input::TimeoutElapsed(Timeout::precommit(Round::new(0))));
+    assert_eq!(n.st.round(), Round::new(1), "the node is in round 1");
+    let p1 = n.proposer(HH, 1);
+    assert_ne!(p1, n.addrs[0]);
+    assert!(proposals_written(&n).is_empty(), "{:?}", entry_kinds(&n.h.wal));
+    n.h.clear();
+
+    n.feed(Input::Proposal(honest_proposal(HH, Round::new(1), p1, b"V")));
+    assert_eq!(n.h.kinds(), vec!["VerifySignature", "WalAppend", "VerifiedProposal"]);
+
+    n.h.clear();
+    n.feed(Input::Proposal(proposal_with_pol(HH, Round::new(1), Round::new(0), p1, b"V")));
+    assert_eq!(
+        n.h.kinds(),
+        vec!["VerifySignature", "VerifiedProposal"],
+        "verified and handed to the host, and nothing is written for it"
+    );
+    let written = proposals_written(&n);
+    assert_eq!(written.len(), 1, "the log holds one proposal for this round and value");
+    assert_eq!(written[0].message.pol_round, Round::Nil, "the first copy");
+
+    n.feed(proposed_value(HH, Round::new(1), p1, b"V"));
+    let full = n
+        .st
+        .full_proposal_at_round_and_proposer(&HkHeight::new(HH), Round::new(1), &p1)
+        .expect("the value completes the proposal");
+    assert_eq!(full.proposal.message.pol_round, Round::Nil, "the keeper holds the first copy");
+}
+
+/// A node that starts again on its log. The log of the first run holds the proposal once,
+/// however often it was delivered; the read-back stores it once; and the same proposal
+/// delivered again after the read-back is verified and handed to the host, and asks the log
+/// for nothing. (The recorder keeps the entry the core names while the log is read back; the
+/// engine writes nothing in that phase, so the file holds the proposal once.)
+#[test]
+fn a_proposal_read_back_from_the_log_is_not_written_again() {
+    // The first run. The node ends with this block: the harness runs one node at a time.
+    let (signed, wal) = {
+        let mut first = Node::at(H);
+        first.start_height(H);
+        let p = first.proposer(H, 0);
+        let signed = honest_proposal(H, Round::new(0), p, b"batch");
+        first.feed(Input::Proposal(signed.clone()));
+        first.feed(Input::Proposal(signed.clone()));
+        assert_eq!(
+            entry_kinds(&first.h.wal),
+            vec!["proposal"],
+            "the log of the first run holds the proposal once"
+        );
+        (signed, first.h.wal.clone())
+    };
+
+    let mut n = replayed(H, &wal);
+    assert_eq!(entry_kinds(&n.h.wal), vec!["proposal"], "the read-back stores the proposal once");
+    n.h.clear();
+
+    n.feed(Input::Proposal(signed));
+    assert_eq!(
+        n.h.kinds(),
+        vec!["VerifySignature", "VerifiedProposal"],
+        "verified and handed to the host, and nothing is written"
+    );
+    assert_eq!(
+        entry_kinds(&n.h.wal),
+        vec!["proposal"],
+        "nothing is added for a proposal that was read back"
+    );
 }

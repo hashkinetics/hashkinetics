@@ -107,10 +107,56 @@ fn submit(base: &str, tx: &SignedTx) -> String {
         .and_then(|r| r.get("txid")?.as_str().map(str::to_string))
         .unwrap_or_else(|| "submit-failed".into())
 }
-fn receipt(base: &str, txid: &str) -> Option<String> {
-    let v = rpc(base, "hk_getReceipt", json!({ "txid": txid }));
-    let r = v.get("result")?;
-    if r.get("found")?.as_bool()? { r.get("detail")?.as_str().map(str::to_string) } else { None }
+/// What the node answers for one transaction (`hk_getReceipt`): the one reader of this
+/// binary for its three answers.
+enum TxAnswer {
+    /// A receipt of a committed block: its detail (the detail of a refusal begins with
+    /// `rejected`).
+    OnChain(String),
+    /// No receipt, and the node asked left the transaction out of a block it built, because
+    /// the chain would have refused it: the reason, and the height of that block. The
+    /// transaction is in no block and took no nonce and no fee; the answer is that one
+    /// node's and it is not final (another node's proposer may still include it).
+    NotProposed { reason: String, height: u64 },
+    /// Neither.
+    Nothing,
+}
+
+/// A receipt wins over everything beside it; "not proposed" is read only from `found: false`
+/// with an object that carries a text `reason` and a whole, non-negative `height`; any other
+/// JSON is `Nothing`. Never panics.
+fn read_tx_answer(v: &Value) -> TxAnswer {
+    let Some(r) = v.get("result") else { return TxAnswer::Nothing };
+    match r.get("found").and_then(|f| f.as_bool()) {
+        Some(true) => match r.get("detail").and_then(|d| d.as_str()) {
+            Some(detail) => TxAnswer::OnChain(detail.to_string()),
+            None => TxAnswer::Nothing,
+        },
+        Some(false) => {
+            let left_out = r.get("not_proposed");
+            let reason = left_out.and_then(|n| n.get("reason")).and_then(|x| x.as_str());
+            let height = left_out.and_then(|n| n.get("height")).and_then(|x| x.as_u64());
+            match (reason, height) {
+                (Some(reason), Some(height)) => TxAnswer::NotProposed { reason: reason.to_string(), height },
+                _ => TxAnswer::Nothing,
+            }
+        }
+        None => TxAnswer::Nothing,
+    }
+}
+
+fn tx_answer(base: &str, txid: &str) -> TxAnswer {
+    read_tx_answer(&rpc(base, "hk_getReceipt", json!({ "txid": txid })))
+}
+
+/// The one text for a "not proposed" answer: who says it, the reason, and that it is no
+/// receipt and not final.
+fn not_proposed_text(reason: &str, height: u64) -> String {
+    format!(
+        "not proposed by the node asked: it left this transaction out of the block it built at height {height}, \
+         because the chain would have refused it: {reason} — the transaction is in no block and took no \
+         nonce and no fee; this is not final (another node may still include it)"
+    )
 }
 
 fn wait<F: FnMut() -> bool>(label: &str, mut f: F) -> bool {
@@ -125,18 +171,44 @@ fn wait<F: FnMut() -> bool>(label: &str, mut f: F) -> bool {
     false
 }
 
+/// Wait until `id`'s nonce has moved from `n` to `n + 1` (the transaction signed at `n` was
+/// applied). The wait ends at once, as not applied, when the node answers "not proposed" for
+/// `txid`; when it fails, the node's answer for the transaction is printed — a receipt of a
+/// committed block as a receipt, "not proposed" as what it is (no receipt, not final).
+fn wait_applied(base: &str, label: &str, id: &H256, n: u64, txid: &str) -> bool {
+    let mut left_out: Option<(String, u64)> = None;
+    let done = wait(label, || {
+        if get_nonce(base, id) == n + 1 {
+            return true;
+        }
+        if let TxAnswer::NotProposed { reason, height } = tx_answer(base, txid) {
+            left_out = Some((reason, height));
+            return true;
+        }
+        false
+    });
+    if let Some((reason, height)) = left_out {
+        println!("   ∅ no receipt: {}", not_proposed_text(&reason, height));
+        return false;
+    }
+    if done {
+        return true;
+    }
+    match tx_answer(base, txid) {
+        TxAnswer::OnChain(r) => println!("   consensus receipt: {r}"),
+        TxAnswer::NotProposed { reason, height } => {
+            println!("   ∅ no receipt: {}", not_proposed_text(&reason, height))
+        }
+        TxAnswer::Nothing => {}
+    }
+    false
+}
+
 /// Send a tx from `seed`/`id` at its current on-chain nonce; wait for the ratchet.
 fn send_wait(base: &str, seed: &[u8], id: &H256, payload: Tx, label: &str) -> bool {
     let n = get_nonce(base, id);
     let txid = submit(base, &sign_at(seed, *id, n, payload));
-    if wait(label, || get_nonce(base, id) == n + 1) {
-        true
-    } else {
-        if let Some(r) = receipt(base, &txid) {
-            println!("   rejected: {r}");
-        }
-        false
-    }
+    wait_applied(base, label, id, n, &txid)
 }
 
 fn dollars(a: Amount) -> String {
@@ -213,10 +285,7 @@ fn run_demo(base: &str, docs: &PathBuf) -> eyre::Result<()> {
         max_steps: MAX_STEPS,
         expiry: BIG_EXPIRY,
     }));
-    if !wait("channel funded", || get_nonce(base, &searcher) == s_nonce + 1) {
-        if let Some(r) = receipt(base, &txid) {
-            println!("   rejected: {r}");
-        }
+    if !wait_applied(base, "channel funded", &searcher, s_nonce, &txid) {
         eyre::bail!("channel open failed");
     }
     println!("    ✓ channel open, $1 escrowed under the mandate.\n");

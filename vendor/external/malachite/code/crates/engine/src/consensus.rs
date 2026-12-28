@@ -13,12 +13,13 @@ use tracing::{debug, error, error_span, info, warn};
 
 use malachitebft_codec as codec;
 use malachitebft_config::{ConsensusConfig, TimeoutConfig};
+use malachitebft_core_consensus::util::pretty::{PrettyProposal, PrettyVote};
 use malachitebft_core_consensus::{
     Effect, LivenessMsg, PeerId, Resumable, Resume, SignedConsensusMsg, VoteExtensionError,
 };
 use malachitebft_core_types::{
     Context, Height, Proposal, Round, Timeout, TimeoutKind, ValidatorSet, Validity, Value, ValueId,
-    ValueOrigin, ValueResponse as CoreValueResponse, Vote,
+    ValueOrigin, ValueResponse as CoreValueResponse, Vote, VoteType,
 };
 use malachitebft_metrics::Metrics;
 use malachitebft_signing::{SigningProvider, SigningProviderExt};
@@ -185,7 +186,101 @@ impl<Ctx: Context> From<TimeoutElapsed<Timeout>> for Msg<Ctx> {
 
 type Timers = TimerScheduler<Timeout>;
 
-struct Timeouts {
+/// HK: the sum of the three step timeouts of `config`: propose, prevote and precommit.
+pub fn step_timeouts_sum(config: &TimeoutConfig) -> Duration {
+    config.timeout_propose + config.timeout_prevote + config.timeout_precommit
+}
+
+/// HK: how long a rebroadcast timeout runs.
+///
+/// `running` holds the step timeouts of the height in progress: each one grows by its delta
+/// whenever a timeout of its step elapses, and all go back to the configured values when a
+/// height starts. `configured` holds the step timeouts as the node's configuration gives them.
+///
+/// While `vote_owed` is true (the signer has still to sign a prevote or a precommit of the
+/// round in progress, see [`OwedVotes`]), the duration is the sum of the three CONFIGURED step
+/// timeouts: a seat that owes a vote is asked for its signature again at a constant interval,
+/// however many step timeouts of the height have elapsed. Otherwise the duration is the sum of
+/// the three running step timeouts.
+///
+/// The rule sits here, in one function of plain values, and the `ScheduleTimeout` effect is
+/// the only place that starts a rebroadcast timer: every rebroadcast timer is given its
+/// duration by this function.
+pub fn rebroadcast_duration(
+    running: &TimeoutConfig,
+    configured: &TimeoutConfig,
+    vote_owed: bool,
+) -> Duration {
+    if vote_owed {
+        step_timeouts_sum(configured)
+    } else {
+        step_timeouts_sum(running)
+    }
+}
+
+/// HK: which of this node's own votes of the round in progress its signer has still to sign.
+///
+/// One flag per vote type. A flag is set when the last request for the signature of a vote of
+/// that type was answered without a signature, and cleared when such a request is answered
+/// with one; both are cleared when all timeouts are cancelled, which the consensus core asks
+/// for whenever a round or a height starts. So a set flag always speaks of the round in
+/// progress. A flag is also cleared once the core keeps the vote no more
+/// ([`OwedVotes::core_keeps`]): the core lets a vote go without a request to the signer when
+/// nothing more is signed for it. A proposal sets no flag: the core keeps no proposal without
+/// a signature.
+///
+/// In memory only. The flags choose the duration of the rebroadcast timeout
+/// ([`rebroadcast_duration`]) and nothing else: whether a signature is given is the signer's
+/// decision at every request.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct OwedVotes {
+    prevote: bool,
+    precommit: bool,
+}
+
+impl OwedVotes {
+    /// The signer answered a request for the signature of a vote of type `vote_type`;
+    /// `signed` says whether it gave the signature. Only the flag of that type changes.
+    pub fn asked(&mut self, vote_type: VoteType, signed: bool) {
+        match vote_type {
+            VoteType::Prevote => self.prevote = !signed,
+            VoteType::Precommit => self.precommit = !signed,
+        }
+    }
+
+    /// All timeouts were cancelled (a round or a height starts): no vote is owed.
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// The consensus core says which votes it keeps without a signature, after an input
+    /// was processed: `prevote_kept` for a prevote, `precommit_kept` for a precommit. The
+    /// flag of a vote the core keeps no more is cleared: no signature is asked for that
+    /// vote again, so it is not owed. No flag is set here: a flag is set only by a request
+    /// that was answered without a signature ([`OwedVotes::asked`]).
+    pub fn core_keeps(&mut self, prevote_kept: bool, precommit_kept: bool) {
+        self.prevote &= prevote_kept;
+        self.precommit &= precommit_kept;
+    }
+
+    /// The signer has still to sign a prevote of the round in progress.
+    pub fn prevote(&self) -> bool {
+        self.prevote
+    }
+
+    /// The signer has still to sign a precommit of the round in progress.
+    pub fn precommit(&self) -> bool {
+        self.precommit
+    }
+
+    /// The signer has still to sign a prevote or a precommit of the round in progress.
+    pub fn any(&self) -> bool {
+        self.prevote || self.precommit
+    }
+}
+
+/// The step timeouts of the height in progress (the running values).
+pub struct Timeouts {
     config: TimeoutConfig,
 }
 
@@ -203,15 +298,17 @@ impl Timeouts {
             TimeoutKind::Propose => self.config.timeout_propose,
             TimeoutKind::Prevote => self.config.timeout_prevote,
             TimeoutKind::Precommit => self.config.timeout_precommit,
-            TimeoutKind::Rebroadcast => {
-                self.config.timeout_propose
-                    + self.config.timeout_prevote
-                    + self.config.timeout_precommit
-            }
+            TimeoutKind::Rebroadcast => step_timeouts_sum(&self.config),
         }
     }
 
-    fn increase_timeout(&mut self, step: TimeoutKind) {
+    /// HK: how long a rebroadcast timeout that is scheduled now runs: [`rebroadcast_duration`]
+    /// over this height's running step timeouts.
+    pub fn rebroadcast_duration(&self, configured: &TimeoutConfig, vote_owed: bool) -> Duration {
+        rebroadcast_duration(&self.config, configured, vote_owed)
+    }
+
+    pub fn increase_timeout(&mut self, step: TimeoutKind) {
         let c = &mut self.config;
         match step {
             TimeoutKind::Propose => c.timeout_propose += c.timeout_propose_delta,
@@ -243,6 +340,10 @@ pub struct State<Ctx: Context> {
 
     /// Timeouts configuration
     timeouts: Timeouts,
+
+    /// HK: the votes of the round in progress that this node's signer has still to sign.
+    /// While one is owed, the rebroadcast timeout runs for a constant duration.
+    owed_votes: OwedVotes,
 
     /// The state of the consensus state machine
     consensus: ConsensusState<Ctx>,
@@ -278,6 +379,7 @@ struct HandlerState<'a> {
     phase: Phase,
     timers: &'a mut Timers,
     timeouts: &'a mut Timeouts,
+    owed_votes: &'a mut OwedVotes,
 }
 
 impl<Ctx> Consensus<Ctx>
@@ -322,7 +424,7 @@ where
         state: &mut State<Ctx>,
         input: ConsensusInput<Ctx>,
     ) -> Result<(), ConsensusError<Ctx>> {
-        malachitebft_core_consensus::process!(
+        let result: Result<(), ConsensusError<Ctx>> = malachitebft_core_consensus::process!(
             input: input,
             state: &mut state.consensus,
             metrics: &self.metrics,
@@ -331,11 +433,24 @@ where
                     phase: state.phase,
                     timers: &mut state.timers,
                     timeouts: &mut state.timeouts,
+                    owed_votes: &mut state.owed_votes,
                 };
 
                 self.handle_effect(myself, handler_state, effect).await
             }
-        )
+        );
+
+        // HK: the core lets a vote it kept without a signature go, with no request to the
+        // signer, when nothing more is signed for it (its height is decided, its round is
+        // over, or the precommit of its round is signed). Such a vote is owed no more, so
+        // its flag is cleared here, after every input, whatever the input came to: the
+        // rebroadcast timeouts scheduled from here on run for their running duration again.
+        state.owed_votes.core_keeps(
+            state.consensus.unsigned_prevote.is_some(),
+            state.consensus.unsigned_precommit.is_some(),
+        );
+
+        result
     }
 
     #[async_recursion]
@@ -725,26 +840,59 @@ where
         &self,
         height: Ctx::Height,
     ) -> Result<Vec<WalEntry<Ctx>>, ActorProcessingErr> {
-        let result = ractor::call!(self.wal, WalMsg::StartedHeight, height)?;
+        use crate::wal::LogCall;
 
-        match result {
-            Ok(None) => {
+        let result = ractor::call!(self.wal, WalMsg::StartedHeight, height);
+
+        // The log answers with the entries of this height that can be read, in order, up
+        // to the first one that cannot (it says so itself when it stops early). A log that
+        // answers with an error could not be made ready: the height starts with nothing
+        // from it and the node goes on. The operator is told at the first such answer
+        // after a start that the log answered (one line and one count for a run of them:
+        // `crate::wal::FaultEpisodes`), as for an entry that could not be written
+        // (`wal_append`). A log that owes a restart answers the start of a height it has not taken
+        // yet with that until the restart is done; its thread reports that restart, once, and
+        // no line is added here. A log that does not answer is gone, and no height is
+        // started without a log: the process ends.
+        match crate::wal::log_call(result, &crate::wal::FETCH_FAULTS) {
+            LogCall::Done(None) => {
                 // Nothing to replay
                 debug!(%height, "No WAL entries to replay");
                 Ok(Default::default())
             }
 
-            Ok(Some(entries)) => {
+            LogCall::Done(Some(entries)) => {
                 info!("Found {} WAL entries", entries.len());
 
                 Ok(entries)
             }
 
-            Err(e) => {
-                error!(%height, "Error when notifying WAL of started height: {e}");
+            LogCall::Fault { why, first } => {
+                if first {
+                    error!(
+                        %height,
+                        "the engine log could not be made ready for height {height}: {why}. The height \
+                         starts with nothing from the log; the node goes on and follows the chain. This \
+                         seat may sign nothing new at this height and signs again at the next one. Check \
+                         the disk of the node's home, and leave the log and sign_record.bin in place: \
+                         the sign record covers the safety part of a log fault when it was live for \
+                         every signature of the height. Further heights that start this way are not \
+                         logged until the log answers the start of a height"
+                    );
+                } else {
+                    debug!(
+                        %height,
+                        "the engine log could not be made ready for height {height}: {why}"
+                    );
+                }
+
                 self.tx_event
-                    .send(|| Event::WalReplayError(Arc::new(e.into())));
+                    .send(|| Event::WalReplayError(Arc::new(why.into())));
                 Ok(Default::default())
+            }
+
+            LogCall::Gone(why) => {
+                crate::wal::end_process_without_log("the start of a height", &why)
             }
         }
     }
@@ -769,12 +917,15 @@ where
         self.tx_event
             .send(|| Event::WalReplayBegin(height, entries.len()));
 
+        // The lines below name each entry by its height, its round and the id of its value
+        // (a timeout: by its step and its round): a value is never written out, whatever its
+        // size, and neither is a signature.
         for entry in entries {
             self.tx_event.send(|| Event::WalReplayEntry(entry.clone()));
 
             match entry {
                 WalEntry::ConsensusMsg(Vote(vote)) => {
-                    info!("Replaying vote: {vote:?}");
+                    info!("Replaying vote: {}", PrettyVote::<Ctx>(&vote.message));
 
                     if let Err(e) = self
                         .process_input(myself, state, ConsensusInput::Vote(vote))
@@ -788,7 +939,10 @@ where
                 }
 
                 WalEntry::ConsensusMsg(Proposal(proposal)) => {
-                    info!("Replaying proposal: {proposal:?}");
+                    info!(
+                        "Replaying proposal: {}",
+                        PrettyProposal::<Ctx>(&proposal.message)
+                    );
 
                     if let Err(e) = self
                         .process_input(myself, state, ConsensusInput::Proposal(proposal))
@@ -812,7 +966,10 @@ where
                 }
 
                 WalEntry::ProposedValue(value) => {
-                    info!("Replaying proposed value: {value:?}");
+                    info!(
+                        "Replaying proposed value: {}",
+                        crate::wal::ValueSummary(&value)
+                    );
 
                     if let Err(e) = self
                         .process_input(
@@ -896,44 +1053,73 @@ where
         entry: WalEntry<Ctx>,
         phase: Phase,
     ) -> Result<(), ActorProcessingErr> {
+        use crate::wal::LogCall;
+
         if phase == Phase::Recovering {
             return Ok(());
         }
 
         let result = ractor::call!(self.wal, WalMsg::Append, height, entry);
 
-        match result {
-            Ok(Ok(())) => {
+        // An entry that could not be written: the running process holds what the entry
+        // would have held, so the input is processed and the seat keeps voting. The
+        // operator is told at the first failure after a success (one line and one count
+        // for a run of failures: `crate::wal::FaultEpisodes`). A log that does not answer
+        // is gone: the process ends.
+        match crate::wal::log_call(result, &crate::wal::APPEND_FAULTS) {
+            LogCall::Done(()) => {
                 // Success
             }
-            Ok(Err(e)) => {
-                error!("Failed to append entry to WAL: {e}");
+            LogCall::Fault { why, first: true } => {
+                error!(
+                    "an entry could not be written to the engine log: {why}. The node goes on and \
+                     this seat keeps voting. Check the disk of the node's home; a start of this \
+                     node inside this height may leave the seat without new signatures until the \
+                     next height. Leave the log and sign_record.bin in place: the sign record \
+                     covers the safety part of a log fault when it was live for every signature \
+                     of the height. Further failed writes are not logged until a write succeeds"
+                );
             }
-            Err(e) => {
-                error!("Failed to send Append command to WAL actor: {e}");
+            LogCall::Fault { why, first: false } => {
+                debug!("an entry could not be written to the engine log: {why}");
             }
+            LogCall::Gone(why) => crate::wal::end_process_without_log("append", &why),
         }
 
         Ok(())
     }
 
     async fn wal_flush(&self, phase: Phase) -> Result<(), ActorProcessingErr> {
+        use crate::wal::LogCall;
+
         if phase == Phase::Recovering {
             return Ok(());
         }
 
         let result = ractor::call!(self.wal, WalMsg::Flush);
 
-        match result {
-            Ok(Ok(())) => {
+        // A flush that failed is handled as an entry that could not be written
+        // (`wal_append`): the node goes on, the operator is told once per run of failures,
+        // and a log that does not answer ends the process. A signature that follows a
+        // failed flush is still held to its place by the sign record.
+        match crate::wal::log_call(result, &crate::wal::FLUSH_FAULTS) {
+            LogCall::Done(()) => {
                 // Success
             }
-            Ok(Err(e)) => {
-                error!("Failed to flush WAL to disk: {e}");
+            LogCall::Fault { why, first: true } => {
+                error!(
+                    "the engine log could not be flushed to disk: {why}. The node goes on and this \
+                     seat keeps voting. Check the disk of the node's home; a start of this node \
+                     inside this height may leave the seat without new signatures until the next \
+                     height. Leave the log and sign_record.bin in place: the sign record covers \
+                     the safety part of a log fault when it was live for every signature of the \
+                     height. Further failed flushes are not logged until a flush succeeds"
+                );
             }
-            Err(e) => {
-                error!("Failed to send Flush command to WAL: {e}");
+            LogCall::Fault { why, first: false } => {
+                debug!("the engine log could not be flushed to disk: {why}");
             }
+            LogCall::Gone(why) => crate::wal::end_process_without_log("flush", &why),
         }
 
         Ok(())
@@ -953,6 +1139,12 @@ where
 
             Effect::CancelAllTimeouts(r) => {
                 state.timers.cancel_all();
+
+                // HK: the core cancels all timeouts when a round or a height starts. A vote
+                // that the signer has still to sign belongs to the round that ends here, so
+                // from here on no vote is owed.
+                state.owed_votes.clear();
+
                 Ok(r.resume_with(()))
             }
 
@@ -962,7 +1154,18 @@ where
             }
 
             Effect::ScheduleTimeout(timeout, r) => {
-                let duration = state.timeouts.duration_for(timeout.kind);
+                // HK: a seat that owes a vote is asked for its signature again at a constant
+                // interval, however many step timeouts of the height have elapsed: while the
+                // signer has still to sign a prevote or a precommit of this round, a
+                // rebroadcast timeout runs for the sum of the three configured step timeouts
+                // (`rebroadcast_duration`). Every other timeout runs for its running value.
+                let duration = match timeout.kind {
+                    TimeoutKind::Rebroadcast => state.timeouts.rebroadcast_duration(
+                        &self.consensus_config.timeouts,
+                        state.owed_votes.any(),
+                    ),
+                    kind => state.timeouts.duration_for(kind),
+                };
                 state.timers.start_timer(timeout, duration);
 
                 Ok(r.resume_with(()))
@@ -997,15 +1200,32 @@ where
                 // made. While the log is being read back at a start, no flush is done.
                 self.wal_flush(state.phase).await?;
 
+                let (height, round) = (proposal.height(), proposal.round());
+
                 let start = Instant::now();
 
-                let signed_proposal = self.signing_provider.sign_proposal(proposal).await?;
+                // HK: a signature that the signer does not give is an ordinary answer. The
+                // core is resumed with `Resume::Continue`, which it reads as "no signature"
+                // (`try_sign_proposal`), and goes on without this proposal; no flag is set,
+                // because the core keeps no proposal
+                // without a signature.
+                match self.signing_provider.sign_proposal(proposal).await {
+                    Ok(signed_proposal) => {
+                        self.metrics
+                            .signature_signing_time
+                            .observe(start.elapsed().as_secs_f64());
 
-                self.metrics
-                    .signature_signing_time
-                    .observe(start.elapsed().as_secs_f64());
+                        Ok(r.resume_with(signed_proposal))
+                    }
+                    Err(_) => {
+                        debug!(
+                            %height, %round,
+                            "The signer gave no signature for this proposal: the core goes on without it"
+                        );
 
-                Ok(r.resume_with(signed_proposal))
+                        Ok(Resume::Continue)
+                    }
+                }
             }
 
             Effect::SignVote(vote, r) => {
@@ -1013,15 +1233,38 @@ where
                 // for a proposal above.
                 self.wal_flush(state.phase).await?;
 
+                let vote_type = vote.vote_type();
+                let (height, round) = (vote.height(), vote.round());
+
                 let start = Instant::now();
 
-                let signed_vote = self.signing_provider.sign_vote(vote).await?;
+                // HK: a signature that the signer does not give is an ordinary answer. The
+                // core is resumed with `Resume::Continue`, which it reads as "no signature"
+                // (`try_sign_vote`): it keeps the vote and asks for its signature again at the
+                // rebroadcast timeout. The answer is noted per vote type (`OwedVotes`): while
+                // a vote of this round is owed, that timeout runs for a constant
+                // duration.
+                match self.signing_provider.sign_vote(vote).await {
+                    Ok(signed_vote) => {
+                        self.metrics
+                            .signature_signing_time
+                            .observe(start.elapsed().as_secs_f64());
 
-                self.metrics
-                    .signature_signing_time
-                    .observe(start.elapsed().as_secs_f64());
+                        state.owed_votes.asked(vote_type, true);
 
-                Ok(r.resume_with(signed_vote))
+                        Ok(r.resume_with(signed_vote))
+                    }
+                    Err(_) => {
+                        state.owed_votes.asked(vote_type, false);
+
+                        debug!(
+                            ?vote_type, %height, %round,
+                            "The signer gave no signature for this vote: the core keeps the vote and asks again"
+                        );
+
+                        Ok(Resume::Continue)
+                    }
+                }
             }
 
             Effect::VerifySignature(msg, pk, r) => {
@@ -1216,7 +1459,12 @@ where
             }
 
             // HK (v0.19.12): a proposal for the current height whose signature verified
-            // and whose value consensus does not hold yet. Its own value goes to the host; the
+            // and whose value consensus does not hold yet; in `proposal-and-parts` mode the core
+            // also hands over this node's OWN signed proposal whose value it holds, when that
+            // proposal reaches it as an input (read back from the WAL at a start, or sent by a
+            // peer; one signed in this run is not handed back), once per round and value id of
+            // a height and run (`on_proposal`, `State::own_values_handed`). Its own value goes to
+            // the host; the
             // host's answer comes back as `Msg::ReceivedProposedValue` with origin `Consensus`.
             // If the host refuses the value it does not answer,
             // and the proposal stays stored without a value. This also runs while the WAL is
@@ -1373,6 +1621,7 @@ where
         Ok(State {
             timers: Timers::new(Box::new(myself)),
             timeouts: Timeouts::new(self.consensus_config.timeouts),
+            owed_votes: OwedVotes::default(),
             consensus: ConsensusState::new(
                 self.ctx.clone(),
                 self.params.clone(),
@@ -1489,5 +1738,78 @@ fn span_round<Ctx: Context>(round: Round, msg: &Msg<Ctx>) -> Round {
         Round::new(0)
     } else {
         round
+    }
+}
+
+/// The votes the signer has still to sign, as the consensus actor notes them. No actor runs
+/// here: the rules are the flags and the function the actor uses.
+#[cfg(test)]
+mod hk_owed_votes_tests {
+    use super::*;
+
+    /// A vote the core keeps no more is owed no more: its flag is cleared, the flag of a
+    /// vote the core still keeps stays, and the core's answer sets no flag.
+    #[test]
+    fn a_vote_the_core_keeps_no_more_is_owed_no_more() {
+        let mut owed = OwedVotes::default();
+        owed.asked(VoteType::Prevote, false);
+        owed.asked(VoteType::Precommit, false);
+        assert!(owed.prevote() && owed.precommit());
+
+        // The core keeps both votes: both are still owed.
+        owed.core_keeps(true, true);
+        assert!(owed.prevote() && owed.precommit());
+
+        // The core let the prevote go and keeps the precommit.
+        owed.core_keeps(false, true);
+        assert!(!owed.prevote(), "a prevote the core keeps no more is not owed");
+        assert!(owed.precommit(), "the precommit the core keeps is still owed");
+        assert!(owed.any());
+
+        // The core keeps the prevote alone: the precommit is owed no more, and the prevote,
+        // whose flag was cleared, is not owed again by this answer.
+        owed.core_keeps(true, false);
+        assert_eq!(owed, OwedVotes::default(), "no flag is set by what the core keeps");
+        assert!(!owed.any());
+
+        // The core keeps both votes while no request was answered without a signature (a
+        // vote that was signed and is not published yet): nothing is owed.
+        owed.core_keeps(true, true);
+        assert_eq!(owed, OwedVotes::default(), "no flag is set by what the core keeps");
+
+        // A precommit that is owed stays owed while the core keeps it, whatever it says
+        // of the prevote.
+        owed.asked(VoteType::Precommit, false);
+        owed.core_keeps(false, true);
+        assert!(owed.precommit() && !owed.prevote());
+    }
+
+    /// While a vote is owed the rebroadcast timeout runs for the sum of the configured step
+    /// timeouts; once the core keeps that vote no more, it runs for the sum of the running
+    /// step timeouts again.
+    #[test]
+    fn the_rebroadcast_timeout_runs_for_its_running_duration_once_the_core_keeps_no_vote() {
+        let configured = TimeoutConfig::default();
+
+        // Step timeouts of the height have elapsed: the running values have grown.
+        let mut running = configured;
+        running.timeout_propose += Duration::from_secs(4);
+        running.timeout_prevote += Duration::from_secs(2);
+        assert_ne!(step_timeouts_sum(&running), step_timeouts_sum(&configured));
+
+        let mut owed = OwedVotes::default();
+        owed.asked(VoteType::Prevote, false);
+        assert_eq!(
+            rebroadcast_duration(&running, &configured, owed.any()),
+            step_timeouts_sum(&configured),
+            "a seat that owes a vote is asked again at the constant interval"
+        );
+
+        owed.core_keeps(false, false);
+        assert_eq!(
+            rebroadcast_duration(&running, &configured, owed.any()),
+            step_timeouts_sum(&running),
+            "no vote is owed: the running interval"
+        );
     }
 }

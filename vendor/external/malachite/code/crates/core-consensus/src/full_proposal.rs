@@ -239,7 +239,21 @@ impl<Ctx: Context> FullProposalKeeper<Ctx> {
         }
     }
 
+    /// Stores a proposal as [`Self::store_new_proposal`] does, for a caller that has no use
+    /// for its answer.
     pub fn store_proposal(&mut self, new_proposal: SignedProposal<Ctx>) {
+        self.store_new_proposal(new_proposal);
+    }
+
+    /// HK: stores a proposal and answers whether the keeper took it.
+    ///
+    /// `true`: the proposal is now held, as a new entry of its height and round or as the
+    /// proposal of a value that was held there without one. `false`: the keeper already
+    /// holds a proposal for the same height, round and value id; it keeps that one and
+    /// drops the proposal given here, also when the two differ in their proof-of-lock
+    /// round or in their signature. A proposal for another value at a height and round the
+    /// keeper holds something for is taken as an entry of its own (`true`).
+    pub fn store_new_proposal(&mut self, new_proposal: SignedProposal<Ctx>) -> bool {
         let key = (new_proposal.height(), new_proposal.round());
 
         match self.keeper.get_mut(&key) {
@@ -250,6 +264,8 @@ impl<Ctx: Context> FullProposalKeeper<Ctx> {
                 // - else just add the proposal.
                 let new_entry = self.new_entry(new_proposal);
                 self.keeper.insert(key, vec![new_entry]);
+
+                true
             }
             Some(entries) => {
                 // We have seen values and/ or proposals for this height and round.
@@ -260,7 +276,7 @@ impl<Ctx: Context> FullProposalKeeper<Ctx> {
                         Entry::Full(full_proposal) => {
                             if full_proposal.proposal.value().id() == new_proposal.value().id() {
                                 // Redundant proposal, no need to check the pol_round if same value
-                                return;
+                                return false;
                             }
                         }
                         Entry::ValueOnly(value, _validity) => {
@@ -270,13 +286,13 @@ impl<Ctx: Context> FullProposalKeeper<Ctx> {
                                     Entry::full(value, validity, new_proposal)
                                 });
 
-                                return;
+                                return true;
                             }
                         }
                         Entry::ProposalOnly(proposal) => {
                             if proposal.value().id() == new_proposal.value().id() {
                                 // Redundant proposal, no need to check the pol_round if same value
-                                return;
+                                return false;
                             }
                         }
                         Entry::Empty => {
@@ -289,6 +305,8 @@ impl<Ctx: Context> FullProposalKeeper<Ctx> {
                 // Append new partial proposal
                 let new_entry = self.new_entry(new_proposal);
                 self.keeper.entry(key).or_default().push(new_entry);
+
+                true
             }
         }
     }

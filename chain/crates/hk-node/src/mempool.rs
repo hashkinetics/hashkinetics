@@ -150,10 +150,9 @@
 //! [`MAX_SENDER_PENDING_BYTES`] per sender, refused with "retry later" (`PoolBytesFull`,
 //! `SenderBytesFull`) — and keeps each pending tx's txid and encoded size beside it, so a running
 //! total follows every admission, prune and restore.
-//! Both restore paths drop a pending tx these rules or caps refuse
-//! ([`Mempool::restore_unchecked`] for the snapshot's pool, [`Mempool::restore_admitted`] for the
-//! WAL), and the proposer ends a block at `crate::batch::MAX_BATCH_TX_BYTES` (state.rs
-//! `select_batch_txs_sized`).
+//! The restore at start drops a pending tx these rules or caps refuse
+//! ([`Mempool::restore_admitted`]), and the proposer ends a block at
+//! `crate::batch::MAX_BATCH_TX_BYTES` (state.rs `select_batch_txs_sized`).
 //! Where every variable-length field of a `SignedTx` (hk-state `tx.rs`) is bounded:
 //!   * `lamport_pk` / `sig` — exactly `PK_LEN` / `SIG_LEN` (M-2, here; apply's verify agrees);
 //!   * `MintToPool.stealth_ct`, `ShieldedSpend.stealth_ct` / `stealth_ct2` — at most
@@ -206,13 +205,48 @@
 //!     a pool transaction of that sender applies (`ProofWait`). A remembered txid never counts
 //!     again. A verification that gives no answer refuses the transaction and counts the wait,
 //!     and its txid is not remembered. Without a verifier, and for every pool
-//!     transaction a restart puts back (the restore paths verify nothing), the pool holds one
-//!     such transaction per sender and [`MAX_UNCHECKED_PROOF_BYTES`] of them in all ("retry
+//!     transaction a restart puts back (the restore at start verifies no proof), the pool holds
+//!     one such transaction per sender and [`MAX_UNCHECKED_PROOF_BYTES`] of them in all ("retry
 //!     later" beyond that), and a new one that a block refuses starts or lengthens the same
 //!     wait.
 //! The two memories and the proof waits are this node's own, live in memory and are empty
 //! after a restart. Like the nonce window they are admission rules: apply knows none of them,
 //! and none changes what a block does.
+//!
+//! Three more rules of this node's own (client-side, no gate; apply knows none of them):
+//!   * A pending transaction that this node's proposer left out of a block it built, because
+//!     a dry run on a copy of the chain refused it (state.rs
+//!     `HkApp::leave_out_what_the_chain_would_refuse`), leaves the pool as a refusal that a
+//!     committed block carried does: the identical pending transaction is taken out
+//!     ([`Mempool::remove_refused`]); one refused after the envelope checks is not admitted
+//!     and not proposed again for [`REFUSED_TXID_BLOCKS`] blocks, and its sender's pending
+//!     transactions at higher nonces leave with it ([`Mempool::note_left_out`]). Nothing
+//!     follows for the sender. A node that does not stand at the chain's tip treats nothing.
+//!   * Every transaction in the pool has passed this version's door against the chain the
+//!     node holds, also after a start. At a start the pool is filled only after the stored
+//!     blocks are applied, and only through [`Mempool::restore_admitted`]: first the pending
+//!     list of the snapshot, then the frames of the mempool log, each judged as a submission
+//!     is (the envelope with its signature, the key's binding along the sender's nonces, the
+//!     settle caps and the budget below, the fee and the amount). What the door refuses is
+//!     left out and counted; a start is never refused for anything in the pool. The door of
+//!     a start is this module's checks: two rules of a submission are the RPC door's alone
+//!     and are not applied at a start — the refusal of a pool transaction that carries no
+//!     proof outside a bundle (rpc.rs `refuse_proof_less_pool_tx`) and the verification of
+//!     a carried pool proof (rpc.rs `door_proof_check`). And where the list holds two
+//!     transactions at one (sender, nonce), the later one takes the place when it passes the
+//!     checks with that place free, and the earlier one is counted: the list is in the order
+//!     the door admitted.
+//!   * The pool holds at most [`MAX_PENDING_SETTLE_LINKS`] links of pending settlements, eight
+//!     times what one block carries. Each pending transaction keeps the link cost the door
+//!     computed for it (`crate::state::settle_cost`; 0 for everything that is not a settle
+//!     with a cost), one counter follows every way into and out of the pool, and a settle
+//!     that would take the counter past the budget is answered "send this one again in a few
+//!     blocks" (`SettleBudgetFull`) at every entry point, right after the settle caps. A cost
+//!     only falls after admission (to 0, when the chain's settled step passes the settle's),
+//!     so the counter never counts less than the pending settles cost. Pending settlements
+//!     therefore take a bounded share of the pool, and all of them together fit the link
+//!     budgets of eight blocks. No pending transaction leaves the pool by age, and none is put
+//!     out to make room.
 //!
 //! Lock discipline: callers that need both locks take `chain` BEFORE `mempool`
 //! (the commit path in state.rs already does; rpc.rs follows the same order).
@@ -255,7 +289,7 @@ pub const MAX_STEALTH_CT_BYTES: usize = 4096;
 /// v0.19.12: the most bytes one transaction may take in the block encoding
 /// ([`tx_encoded_len`]: bincode with the byte fields raw, exactly what the tx adds to
 /// `Batch::encode`), checked by the tx's own bytes in [`Mempool::envelope_verdict`] beside the
-/// field rules, and at both restore paths. It is the bound that sizes proofs, which apply
+/// field rules, and at the restore at start. It is the bound that sizes proofs, which apply
 /// verifies.
 ///
 /// Why 4 MiB: no larger tx reaches a node through a JSON door today. `hk_submitTx` and
@@ -361,6 +395,15 @@ const _: () = assert!(
 );
 const _: () = assert!(MAX_TX_BYTES <= MAX_UNCHECKED_PROOF_BYTES);
 const _: () = assert!(MAX_TX_BYTES <= SENDER_BYTES_PER_BLOCK && SENDER_TXS_PER_BLOCK >= 1);
+
+/// The most links of pending settlements the pool holds at once: eight times the link budget
+/// of one block this node builds (`crate::state::MAX_SETTLE_LINKS_PER_BLOCK`; the number lives
+/// there). The unit is the cost the door computes for a `ChannelSettle`
+/// (`crate::state::settle_cost`), the one the proposer's budget counts. A settle that would
+/// take the pending links past this is refused for now, not for good (`SettleBudgetFull`):
+/// the links come back as pending settles are included or leave the pool. Every settle the
+/// settle caps admit costs at most one block's budget, so an empty budget takes any of them.
+pub const MAX_PENDING_SETTLE_LINKS: u64 = 8 * MAX_SETTLE_LINKS_PER_BLOCK;
 
 /// v0.19.13: the verifier the door checks a pool transaction's proof with — the one the state
 /// machine applies by (`hk_state::State::verifier`).
@@ -480,6 +523,12 @@ pub enum AdmitError {
     /// v0.19.13: the pending pool txs whose proof nothing has verified, plus this one, would
     /// pass [`MAX_UNCHECKED_PROOF_BYTES`] — refused for now: the pool drains as blocks commit.
     UncheckedProofBytesFull { pending: usize, size: usize, max: usize },
+    /// The links of the settlements pending in the pool, plus this settle's
+    /// (`crate::state::settle_cost`), would pass [`MAX_PENDING_SETTLE_LINKS`] — refused for
+    /// now: the links come back as pending settles are included or leave the pool. It
+    /// concerns a `ChannelSettle` with a cost and no other transaction. The answer carries no
+    /// number: it reads the same at every entry point, whatever is pending.
+    SettleBudgetFull,
 }
 
 impl AdmitError {
@@ -578,12 +627,20 @@ impl AdmitError {
             AdmitError::UncheckedProofBytesFull { pending, size, max } => {
                 format!("too many bytes of unverified pool transactions pending ({pending} B pending + {size} B, max {max} B) — retry later")
             }
+            // Capacity, not the tx's fault: the pending settlements take the whole budget
+            // ([`MAX_PENDING_SETTLE_LINKS`], eight blocks' worth of links).
+            AdmitError::SettleBudgetFull => {
+                "the pool holds as many settlements as eight blocks carry: send this one again in a few blocks".into()
+            }
         }
     }
 
     /// v0.19.12: a refusal by the pool's capacity — its count cap, its byte cap or the
     /// sender's pending bytes — rather than by anything in the tx itself. v0.19.13: the quota
     /// of pool txs with an unverified proof and the door's verification slot are capacity too.
+    /// So is the budget of pending settlement links. (Kept in every build; the tests of the
+    /// doors read it.)
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_capacity(&self) -> bool {
         matches!(
             self,
@@ -593,7 +650,19 @@ impl AdmitError {
                 | AdmitError::ProofVerifyBusy
                 | AdmitError::UncheckedProofPending
                 | AdmitError::UncheckedProofBytesFull { .. }
+                | AdmitError::SettleBudgetFull
         )
+    }
+
+    /// A refusal the restore at start meets as a matter of course
+    /// ([`Mempool::restore_admitted`]) and does not count: the transaction is in the pool
+    /// already, because the snapshot's list and the mempool log both hold it (`DuplicateTx`);
+    /// or the chain has passed its nonce (`StaleNonce`). Every other refusal is a rule or a cap
+    /// that keeps the transaction out now, and is counted. A transaction at a nonce that an
+    /// earlier one of the list holds (`DuplicateSlot`) is not counted by that answer: the
+    /// restore judges it once more with the place free, and counts by the second answer.
+    fn routine_at_restore(&self) -> bool {
+        matches!(self, AdmitError::DuplicateTx | AdmitError::DuplicateSlot { .. } | AdmitError::StaleNonce { .. })
     }
 }
 
@@ -644,6 +713,11 @@ struct Pending {
     /// v0.19.13: a pool tx that carries a proof nothing verified before it entered the pool
     /// — counted in the pool's quota of such txs while it is pending.
     unchecked_proof: bool,
+    /// The link cost the door computed for it when it entered the pool
+    /// (`crate::state::settle_cost` against the chain of that moment): 0 for everything but a
+    /// `ChannelSettle` with a cost. Counted in the pool's pending settlement links while it is
+    /// pending, and given back by this very number when it leaves.
+    links: u64,
 }
 
 /// v0.19.13: a refused block tx as the pool's commit rules read it ([`Mempool::note_block`]).
@@ -841,6 +915,10 @@ pub struct Mempool {
     /// their senders — one such tx per sender, [`MAX_UNCHECKED_PROOF_BYTES`] in all.
     unchecked_proof_bytes: usize,
     unchecked_proof_senders: HashSet<AccountId>,
+    /// Σ `links` over `q`: the links of the pending settlements, each as the door costed it
+    /// when it entered — at most [`MAX_PENDING_SETTLE_LINKS`]. It rises only where a tx is
+    /// indexed (`push`) and falls only where one is unindexed (`unindex`).
+    settle_links_pending: u64,
     /// v0.19.13: the verifier the RPC door checks a pool tx's proof with before the tx enters
     /// the pool; `None` when the node has none (`HkApp::new` sets it beside the chain's).
     proof_verifier: Option<DoorProofVerifier>,
@@ -884,12 +962,21 @@ impl Mempool {
             proof_waits: ProofWaits::new(PROOF_WAIT_TABLE_CAP),
             unchecked_proof_bytes: 0,
             unchecked_proof_senders: HashSet::new(),
+            settle_links_pending: 0,
             proof_verifier: None,
         }
     }
 
     pub fn len(&self) -> usize {
         self.q.len()
+    }
+
+    /// The links of the settlements pending in the pool, as the door costed each when it
+    /// entered: the number the budget of [`MAX_PENDING_SETTLE_LINKS`] is held against. (Kept in
+    /// every build; the tests of the restore at start read it.)
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn settle_links_pending(&self) -> u64 {
+        self.settle_links_pending
     }
 
     #[allow(dead_code)] // API completeness next to len()
@@ -1008,21 +1095,69 @@ impl Mempool {
                 behind.insert(tx.sender, tx.nonce);
             }
         }
-        self.drop_runs(&behind, false)
+        self.drop_runs(&behind)
     }
 
-    /// Drop, for each sender in `from`, its pending txs above the nonce given (and the tx at
-    /// that nonce too when `inclusive`). One pass; returns how many left the pool.
-    fn drop_runs(&mut self, from: &HashMap<AccountId, u64>, inclusive: bool) -> usize {
+    /// What a build of this node leaves in the pool's memory for the pending transactions its
+    /// dry run left out of the block at `height` (state.rs
+    /// `HkApp::leave_out_what_the_chain_would_refuse`, right after [`Mempool::remove_refused`]
+    /// took the identical pending transactions out). `left_out` lists the ones refused after
+    /// the envelope checks ([`refused_after_the_envelope`]: their sender's own key signed
+    /// them); `after` is the dry run's own copy of the chain as the block being built leaves
+    /// it. They are treated as a refusal that a committed block carried, [`Mempool::note_block`]:
+    ///   * Each txid is remembered for [`REFUSED_TXID_BLOCKS`] blocks counted from `height`,
+    ///     the height the block is built for: not admitted and not proposed until the chain
+    ///     is at `height` + that many.
+    ///   * The sender's pending txs at higher nonces leave the pool when the left-out tx
+    ///     stands at the sender's next nonce in `after` and the pool holds no other tx at
+    ///     that place: they cannot apply before a tx at that nonce does. `after` is read, not
+    ///     the chain the build started from, so this also holds for a tx that was left out
+    ///     behind a kept tx of the same sender: in the block being built the kept one takes
+    ///     its nonce, and the left-out one stands next.
+    /// Nothing follows for a sender: no proof wait starts or grows here, and no txid enters
+    /// the memory of judged proofs. Returns how many pending txs left the pool.
+    pub fn note_left_out(&mut self, height: u64, after: &hk_state::State, left_out: &[RefusedTx]) -> usize {
+        let until = height.saturating_add(REFUSED_TXID_BLOCKS);
+        for tx in left_out {
+            self.refused.remember(tx.id, until);
+        }
+        let mut behind: HashMap<AccountId, u64> = HashMap::new();
+        for tx in left_out {
+            let stands_next = after.accounts.get(&tx.sender).is_some_and(|acc| acc.nonce == tx.nonce);
+            if stands_next && !self.keys.contains_key(&(tx.sender, tx.nonce)) {
+                behind.insert(tx.sender, tx.nonce);
+            }
+        }
+        self.drop_runs(&behind)
+    }
+
+    /// The txids of `txs` as the pool stored them at the door, in the order of `txs`: one
+    /// pass over the pool and no hash. Each of `txs` is taken to be the pending transaction
+    /// at its (sender, nonce): the caller read `txs` from this pool under the lock it still
+    /// holds (state.rs `build_batch`, for its selection). A place the pool does not hold gets
+    /// the txid computed from the transaction itself.
+    pub fn ids_of(&self, txs: &[SignedTx]) -> Vec<[u8; 32]> {
+        let place: HashMap<(AccountId, u64), usize> =
+            txs.iter().enumerate().map(|(i, tx)| ((tx.sender, tx.nonce), i)).collect();
+        let mut ids: Vec<Option<[u8; 32]>> = vec![None; txs.len()];
+        for p in &self.q {
+            if let Some(i) = place.get(&(p.tx.sender, p.tx.nonce)) {
+                ids[*i] = Some(p.id);
+            }
+        }
+        ids.into_iter().zip(txs).map(|(id, tx)| id.unwrap_or_else(|| txid(tx))).collect()
+    }
+
+    /// Drop, for each sender in `from`, its pending txs above the nonce given. One pass;
+    /// returns how many left the pool.
+    fn drop_runs(&mut self, from: &HashMap<AccountId, u64>) -> usize {
         if from.is_empty() {
             return 0;
         }
         let before = self.q.len();
         let mut kept = VecDeque::with_capacity(before);
         for p in std::mem::take(&mut self.q) {
-            let gone = from
-                .get(&p.tx.sender)
-                .is_some_and(|nonce| p.tx.nonce > *nonce || (inclusive && p.tx.nonce == *nonce));
+            let gone = from.get(&p.tx.sender).is_some_and(|nonce| p.tx.nonce > *nonce);
             if gone {
                 self.unindex(&p);
             } else {
@@ -1066,17 +1201,38 @@ impl Mempool {
     /// (`State::verify_envelope`, the very function the commit path hands its verdicts
     /// from). The only admission-specific rules are the nonce window and the
     /// predecessor-must-be-pending walk, both documented at the top of the module.
+    ///
+    /// Tests only — no build of the node holds this function. The node's doors hand in the
+    /// envelope's verdict and the txid
+    /// ([`try_admit_verified_with_id`](Self::try_admit_verified_with_id),
+    /// [`try_admit_proof_checked_with_id`](Self::try_admit_proof_checked_with_id)), and the
+    /// restore at start judges by [`try_admit_checks`](Self::try_admit_checks), which is
+    /// every check of this function.
+    #[cfg(test)]
     pub fn try_admit(
         &mut self,
         tx: SignedTx,
         chain: &hk_state::State,
     ) -> Result<[u8; 32], AdmitError> {
+        let (id, size, links) = self.try_admit_checks(&tx, chain)?;
+        Ok(self.index_admitted(tx, id, size, links, false))
+    }
+
+    /// Every check of `try_admit` (the tests' plain admission), in its order, with nothing
+    /// indexed: the map checks, the settle caps and the budget of pending settlement links,
+    /// the envelope's two hashes, then everything [`check_gated`](Self::check_gated) asks.
+    /// Returns the txid, the encoded size and the link cost the tx is indexed with.
+    /// `try_admit` indexes what passes; the restore at start
+    /// ([`restore_admitted`](Self::restore_admitted)) judges every pending tx it is handed by
+    /// this same function and keeps a refused one in hand to read its txid.
+    fn try_admit_checks(&self, tx: &SignedTx, chain: &hk_state::State) -> Result<([u8; 32], usize, u64), AdmitError> {
         // Cheap-first: a cap-full pool, a duplicate, or (R18) a settle too far past the
-        // chain's step costs no hash (the WAL replay loop and the tests come through here).
-        let (id, size) = self.gate(&tx)?;
-        Self::channel_settle_cap(&tx, chain)?;
-        let verdict = Self::envelope_verdict(&tx);
-        self.admit_gated(tx, id, size, chain, &verdict, false)
+        // chain's step costs no hash (the restore at start and the tests come through here).
+        let (id, size) = self.gate(tx)?;
+        let links = self.settle_gate(tx, chain)?;
+        let verdict = Self::envelope_verdict(tx);
+        self.check_gated(tx, &id, size, chain, &verdict, false)?;
+        Ok((id, size, links))
     }
 
     /// The map checks every admission starts with — the count cap, the pool's byte cap, the
@@ -1192,11 +1348,10 @@ impl Mempool {
     /// bounds as apply.
     /// Reads the tx only (the symbol rule stops at the length bound first; the size is
     /// [`tx_encoded_len`], a walk that counts a byte field by its length), no hash.
-    /// `envelope_verdict` runs it after the stealth cap; the two restore paths run it on every
-    /// pending tx they put back ([`restore_unchecked`](Self::restore_unchecked),
-    /// [`restore_admitted`](Self::restore_admitted)). v0.19.13: a `Transfer` or a `MintToPool`
-    /// of amount zero is one more of these rules (`ZeroAmount`, apply's own refusal and
-    /// wording).
+    /// `envelope_verdict` runs it after the stealth cap; the restore at start runs it on every
+    /// pending tx it is handed ([`restore_admitted`](Self::restore_admitted)). v0.19.13: a
+    /// `Transfer` or a `MintToPool` of amount zero is one more of these rules (`ZeroAmount`,
+    /// apply's own refusal and wording).
     pub fn field_bounds(tx: &SignedTx) -> Result<(), AdmitError> {
         match &tx.payload {
             Tx::AssetRegister { symbol, .. } if !valid_symbol(symbol) => {
@@ -1234,9 +1389,13 @@ impl Mempool {
     /// each in O(1) before hashing and the proposer costs them 0 — and the delta is taken
     /// against the CHAIN, not against a settle pending here (module doc, "What the door
     /// does NOT judge").
-    fn channel_settle_cap(tx: &SignedTx, chain: &hk_state::State) -> Result<(), AdmitError> {
+    /// Returns the link cost it computed — `settle_cost`, at most one block's budget — and 0
+    /// for a tx that is not a `ChannelSettle`: the number the pool's budget of pending
+    /// settlement links is asked with ([`settle_room`](Self::settle_room)) and the tx is
+    /// indexed with.
+    fn channel_settle_cap(tx: &SignedTx, chain: &hk_state::State) -> Result<u64, AdmitError> {
         let Tx::ChannelSettle { id, step, .. } = &tx.payload else {
-            return Ok(());
+            return Ok(0);
         };
         match chain.settle_delta(id, *step) {
             Some(delta) if delta > MAX_SETTLE_DELTA => return Err(AdmitError::SettleDeltaTooLarge { delta }),
@@ -1249,7 +1408,30 @@ impl Mempool {
         if links > MAX_SETTLE_LINKS_PER_BLOCK {
             return Err(AdmitError::SettleTooCostly { links });
         }
+        Ok(links)
+    }
+
+    /// Room in the pool's budget of pending settlement links for a tx that costs `links`:
+    /// the pending links plus these may not pass [`MAX_PENDING_SETTLE_LINKS`]. A tx that
+    /// costs nothing — every tx that is not a settle, and a settle apply refuses before it
+    /// hashes a link — always has room, also in a full budget. One compare, no hash.
+    fn settle_room(&self, links: u64) -> Result<(), AdmitError> {
+        if links > 0 && self.settle_links_pending.saturating_add(links) > MAX_PENDING_SETTLE_LINKS {
+            return Err(AdmitError::SettleBudgetFull);
+        }
         Ok(())
+    }
+
+    /// What every entry point asks about a settle, right after its map checks and before the
+    /// account, nonce and key walk: the settle caps
+    /// ([`channel_settle_cap`](Self::channel_settle_cap)), then the room in the budget of
+    /// pending settlement links ([`settle_room`](Self::settle_room)). One function for the
+    /// plain admission, both forms that take a txid and the precheck, so the four give one
+    /// answer. Returns the link cost the tx is indexed with.
+    fn settle_gate(&self, tx: &SignedTx, chain: &hk_state::State) -> Result<u64, AdmitError> {
+        let links = Self::channel_settle_cap(tx, chain)?;
+        self.settle_room(links)?;
+        Ok(links)
     }
 
     /// The state-dependent half of admission, under the locks: cap / duplicate / slot,
@@ -1268,8 +1450,8 @@ impl Mempool {
         verdict: &EnvelopeVerdict,
     ) -> Result<[u8; 32], AdmitError> {
         let (id, size) = self.gate(&tx)?;
-        Self::channel_settle_cap(&tx, chain)?;
-        self.admit_gated(tx, id, size, chain, verdict, false)
+        let links = self.settle_gate(&tx, chain)?;
+        self.admit_gated(tx, id, size, links, chain, verdict, false)
     }
 
     /// HR-1 (v0.19.11, review item S1): `try_admit_verified` on a txid the caller already
@@ -1287,8 +1469,8 @@ impl Mempool {
         debug_assert_eq!(id, txid(&tx), "try_admit_verified_with_id: `id` is not this tx's txid");
         let size = tx_encoded_len(&tx);
         self.gate_with_id(&tx, &id, size)?;
-        Self::channel_settle_cap(&tx, chain)?;
-        self.admit_gated(tx, id, size, chain, verdict, false)
+        let links = self.settle_gate(&tx, chain)?;
+        self.admit_gated(tx, id, size, links, chain, verdict, false)
     }
 
     /// v0.19.13: `try_admit_verified_with_id` for a pool tx whose proof the caller verified
@@ -1305,8 +1487,8 @@ impl Mempool {
         debug_assert_eq!(id, txid(&tx), "try_admit_proof_checked_with_id: `id` is not this tx's txid");
         let size = tx_encoded_len(&tx);
         self.gate_with_id(&tx, &id, size)?;
-        Self::channel_settle_cap(&tx, chain)?;
-        self.admit_gated(tx, id, size, chain, verdict, true)
+        let links = self.settle_gate(&tx, chain)?;
+        self.admit_gated(tx, id, size, links, chain, verdict, true)
     }
 
     /// v0.19.13: what the door asks before it verifies a pool tx's proof, under the locks and
@@ -1328,28 +1510,39 @@ impl Mempool {
         }
         let size = tx_encoded_len(tx);
         self.gate_with_id(tx, id, size)?;
-        Self::channel_settle_cap(tx, chain)?;
+        self.settle_gate(tx, chain)?;
         self.check_gated(tx, id, size, chain, verdict, true)
     }
 
-    /// Everything after the gate and the settle cap, shared by every entry point (each runs
-    /// the two cheap steps exactly once, in the same order): the checks
-    /// ([`check_gated`](Self::check_gated)), then the push. `proof_checked`: the caller
-    /// verified this pool tx's proof (v0.19.13); a pool tx that carries a proof nothing
-    /// verified is held to the quota and counted in it while it is pending.
+    /// Everything after the gate and the settle gate, for the entry points that are handed
+    /// the envelope's verdict (each runs the two cheap steps exactly once, in the same order):
+    /// the checks ([`check_gated`](Self::check_gated)), then the push. `links` is what the
+    /// settle gate returned for this tx. `proof_checked`: the caller verified this pool tx's
+    /// proof (v0.19.13); a pool tx that carries a proof nothing verified is held to the quota
+    /// and counted in it while it is pending.
+    #[allow(clippy::too_many_arguments)]
     fn admit_gated(
         &mut self,
         tx: SignedTx,
         id: [u8; 32],
         size: usize,
+        links: u64,
         chain: &hk_state::State,
         verdict: &EnvelopeVerdict,
         proof_checked: bool,
     ) -> Result<[u8; 32], AdmitError> {
         self.check_gated(&tx, &id, size, chain, verdict, proof_checked)?;
+        Ok(self.index_admitted(tx, id, size, links, proof_checked))
+    }
+
+    /// Index a tx that passed every check of its entry point, with its txid, its encoded size
+    /// and the link cost the settle gate returned for it; a pool tx that carries a proof
+    /// nothing verified (`proof_checked` false) enters the quota of such txs. Every entry point
+    /// and the restore at start put a tx into the pool through here. Returns the txid.
+    fn index_admitted(&mut self, tx: SignedTx, id: [u8; 32], size: usize, links: u64, proof_checked: bool) -> [u8; 32] {
         let unchecked_proof = !proof_checked && carries_pool_proof(&tx);
-        self.push(tx, id, size, unchecked_proof);
-        Ok(id)
+        self.push(tx, id, size, links, unchecked_proof);
+        id
     }
 
     /// The checks of [`admit_gated`](Self::admit_gated), with nothing indexed: the envelope's
@@ -1485,22 +1678,6 @@ impl Mempool {
         Ok(())
     }
 
-    /// v0.19.13: at start, before the WAL replay: the pending txs the snapshot put back are
-    /// judged by [`fee_and_amount_cover`](Self::fee_and_amount_cover) against the restored
-    /// chain (the snapshot path itself reads no chain). A tx at its account's current nonce
-    /// that the door would refuse leaves the pool, with its sender's later txs (they cannot
-    /// apply before it). Returns how many left.
-    fn drop_restored_the_chain_cannot_pay(&mut self, chain: &hk_state::State) -> usize {
-        let mut from: HashMap<AccountId, u64> = HashMap::new();
-        for p in &self.q {
-            let next = chain.accounts.get(&p.tx.sender).is_some_and(|acc| acc.nonce == p.tx.nonce);
-            if next && Self::fee_and_amount_cover(&p.tx, chain).is_err() {
-                from.insert(p.tx.sender, p.tx.nonce);
-            }
-        }
-        self.drop_runs(&from, true)
-    }
-
     /// v0.19.13: room in the quota of pool txs whose proof nothing has verified, for one more
     /// of `size` encoded bytes from `sender`: one per sender, [`MAX_UNCHECKED_PROOF_BYTES`] in
     /// all.
@@ -1518,19 +1695,22 @@ impl Mempool {
         Ok(())
     }
 
-    /// Tests: [`insert_restored`](Self::insert_restored) as a yes/no — false if suppressed (a
-    /// duplicate) or refused by a cap.
+    /// Tests only: [`insert_restored`](Self::insert_restored) as a yes/no — false if suppressed
+    /// (a duplicate) or refused by a cap.
     #[cfg(test)]
     pub fn insert_unchecked(&mut self, tx: SignedTx) -> bool {
         matches!(self.insert_restored(tx), Ok(true))
     }
 
-    /// Restore path (the snapshot's pool): insert WITHOUT chain checks but WITH index maintenance,
-    /// duplicate suppression and (v0.19.12) the caps admission applies — the count, the
-    /// pool's bytes and the sender's pending bytes. `Ok(true)` inserted, `Ok(false)` a duplicate
-    /// (suppressed), `Err` the cap that refused it. v0.19.13: a restored pool tx that carries
-    /// a proof counts as unverified (no restore path verifies a proof) and is held to the quota
-    /// of such txs — one per sender, [`MAX_UNCHECKED_PROOF_BYTES`] in all.
+    /// Tests only — no build of the node holds this function: put a tx into the pool WITHOUT
+    /// the door's chain checks but WITH index maintenance, duplicate suppression and the caps
+    /// admission applies (the count, the pool's bytes, the sender's pending bytes, the quota of
+    /// pool txs with an unverified proof). The tests use it to build a pool content the door
+    /// would not admit — frames without a signature, a tx whose txid the pool remembers — and
+    /// then watch the indexes, the proposer's view and the RPC's answers on it. `Ok(true)`
+    /// inserted, `Ok(false)` a duplicate (suppressed), `Err` the cap that refused it. A tx put
+    /// in this way is indexed with a link cost of 0: no chain is read here.
+    #[cfg(test)]
     fn insert_restored(&mut self, tx: SignedTx) -> Result<bool, AdmitError> {
         if self.q.len() >= self.cap {
             return Err(AdmitError::Full);
@@ -1542,22 +1722,21 @@ impl Mempool {
             return Ok(false);
         }
         self.sender_room(&tx.sender, size)?;
-        // v0.19.13: a restored pool tx's proof is unverified — held to the quota, and counted
-        // in it.
+        // a pool tx's proof is unverified here — held to the quota, and counted in it
         let unchecked_proof = carries_pool_proof(&tx);
         if unchecked_proof {
             self.unchecked_proof_room(&tx.sender, size)?;
         }
-        self.push(tx, id, size, unchecked_proof);
+        self.push(tx, id, size, 0, unchecked_proof);
         Ok(true)
     }
 
-    /// v0.19.12: the snapshot's pending txs at start (state.rs `restore_from_store`).
-    /// Each goes back through [`insert_restored`](Self::insert_restored) — no chain checks — unless
-    /// [`field_bounds`](Self::field_bounds) refuses it (a pending tx saved by an earlier version is
-    /// judged by this version's field and size rules) or one of admission's caps does (the count,
-    /// the pool's bytes, the sender's pending bytes). Returns (restored, dropped by those rules
-    /// and caps); a suppressed duplicate counts as neither.
+    /// Tests only — no build of the node holds this function; the node fills its pool at
+    /// start through [`restore_admitted`](Self::restore_admitted) alone. Each tx goes through
+    /// [`insert_restored`](Self::insert_restored) — no chain checks — unless
+    /// [`field_bounds`](Self::field_bounds) refuses it or one of admission's caps does. Returns
+    /// (inserted, dropped by those rules and caps); a suppressed duplicate counts as neither.
+    #[cfg(test)]
     pub fn restore_unchecked(&mut self, txs: impl IntoIterator<Item = SignedTx>) -> (usize, usize) {
         let (mut restored, mut dropped) = (0usize, 0usize);
         for tx in txs {
@@ -1574,46 +1753,147 @@ impl Mempool {
         (restored, dropped)
     }
 
-    /// v0.19.12: the WAL replay at start (state.rs `restore_from_store`). Each frame goes
-    /// through [`try_admit`](Self::try_admit) against the restored chain — the WAL replays
-    /// through the live door — after [`field_bounds`](Self::field_bounds), which `try_admit` also
-    /// applies. The frames those rules or one of the pool's caps refuse
-    /// ([`AdmitError::is_capacity`]) are counted apart from the routine refusals (a stale nonce,
-    /// a duplicate), so the caller reports them once. Returns (restored, dropped by those rules
-    /// and caps). v0.19.13: the replay admits by the door's rules of this version too — a zero
-    /// amount, and the fee and the amount at the account's current nonce against the restored
-    /// chain (the two txid memories and the proof waits are empty right after a start: they
-    /// are memory) — with one difference: it verifies no proof, so a replayed pool tx is held
-    /// to the quota of pool txs with an unverified proof, also on a node that has a verifier; a
-    /// frame that quota refuses is counted with the caps' drops. Before the replay, the pending
-    /// txs the snapshot put back are judged by the same fee and amount checks
-    /// ([`drop_restored_the_chain_cannot_pay`](Self::drop_restored_the_chain_cannot_pay)); what
-    /// leaves the pool there is counted with the drops too.
+    /// The pool at start (state.rs `restore_from_store`, after the stored blocks are applied):
+    /// the one way a pending tx comes back into the pool. The caller hands the pending list of
+    /// the snapshot FIRST and the frames of the mempool log after it; a sender's txs then
+    /// arrive in nonce order, so the walk along its pending nonces finds each predecessor.
+    /// Each tx is judged against the restored chain by [`field_bounds`](Self::field_bounds) and
+    /// then by every check of the plain admission, `try_admit`
+    /// ([`try_admit_checks`](Self::try_admit_checks), the same function): the map checks, the
+    /// settle caps and the budget of pending settlement links, the envelope with its
+    /// signature, the account, the nonce and the key's binding, the fee and the amount at the
+    /// account's current nonce. The two txid memories and the proof waits are empty right
+    /// after a start: they are memory.
+    ///
+    /// These are the pool's checks. Two rules of a submission are the RPC door's alone
+    /// (rpc.rs `admit_one`) and are not applied here:
+    ///   * the refusal of a `MintToPool` / `ShieldedSpend` that carries no proof outside a
+    ///     bundle (rpc.rs `refuse_proof_less_pool_tx`): one that the list holds comes back,
+    ///     and no quota holds it;
+    ///   * the verification of the proof a pool tx carries (rpc.rs `door_proof_check`): no
+    ///     proof is verified here, so a restored pool tx that carries one is held to the quota
+    ///     of pool txs with an unverified proof, also on a node that has a verifier.
+    /// Neither changes what a block does: apply judges every pool tx a block carries.
+    ///
+    /// A tx at a (sender, nonce) that an earlier tx of the list holds is judged once more with
+    /// that place free. When it passes every check it takes the place — in the queue too, so
+    /// the sender's txs stay in nonce order — and the earlier tx leaves the pool: the list is
+    /// in the order the door admitted, so the later tx is the one the door admitted when the
+    /// place had become free again. When it does not pass, the earlier tx stands as it stood.
+    /// The sender's txs at higher nonces are not touched either way.
+    ///
+    /// Returns `(restored, refused)`:
+    ///   * `restored` — the txs the pool gained: each tx that entered a free place. A tx that
+    ///     takes the place of an earlier one adds nothing to it;
+    ///   * `refused` — the txs a rule or a cap of this version keeps out now: a signature that
+    ///     does not verify, a key that does not open the account's commitment, a settle the
+    ///     settle caps or the budget refuse, a nonce with no pending predecessor (the one
+    ///     before it was refused), a field or size rule, a fee or an amount the chain does not
+    ///     cover, the pool's caps and quotas — also when the tx stands at a nonce that an
+    ///     earlier one holds — and the txs that a later one at their nonce put out of the
+    ///     pool. Each such tx counts once, however often the two sources hold it, and not at
+    ///     all when a later place in the list brings it in;
+    ///   * counted as neither ([`AdmitError::routine_at_restore`]): a tx the pool already
+    ///     holds, because both sources carry it; a nonce the chain has passed.
+    /// Nothing here fails: a tx that is refused is left out, and the start goes on.
     pub fn restore_admitted(
         &mut self,
         txs: impl IntoIterator<Item = SignedTx>,
         chain: &hk_state::State,
     ) -> (usize, usize) {
-        let (mut restored, mut dropped) = (0usize, 0usize);
-        dropped += self.drop_restored_the_chain_cannot_pay(chain);
+        let mut restored = 0usize;
+        // the txids the rules and caps refused, or a later tx put out, and that did not enter
+        // the pool later in the list: one tx is counted once
+        let mut refused: HashSet<[u8; 32]> = HashSet::new();
         for tx in txs {
-            if Self::field_bounds(&tx).is_err() {
-                dropped += 1;
-                continue;
-            }
-            match self.try_admit(tx, chain) {
-                Ok(_) => restored += 1,
-                Err(e) if e.is_capacity() => dropped += 1,
-                Err(_) => {}
+            let judged = match Self::field_bounds(&tx) {
+                Ok(()) => self.try_admit_checks(&tx, chain),
+                Err(e) => Err(e),
+            };
+            match judged {
+                Ok((id, size, links)) => {
+                    // refused at its first place in the list and admitted at a later one (its
+                    // predecessor came in between): it is in the pool, so it is not counted
+                    refused.remove(&id);
+                    self.index_admitted(tx, id, size, links, false);
+                    restored += 1;
+                }
+                Err(AdmitError::DuplicateSlot { .. }) => {
+                    // an earlier tx of the list holds this tx's nonce: take that one out of
+                    // the pool and judge this one with the place free
+                    let Some(place) = self.place_of(&tx.sender, tx.nonce) else {
+                        continue;
+                    };
+                    let Some(earlier) = self.take_at(place) else {
+                        continue;
+                    };
+                    let with_the_place_free = self.try_admit_checks(&tx, chain);
+                    match with_the_place_free {
+                        Ok((later_id, size, links)) => {
+                            // it passes: it stands where the earlier one stood, and the
+                            // earlier one is counted
+                            self.index_admitted(tx, later_id, size, links, false);
+                            self.move_last_to(place);
+                            refused.remove(&later_id);
+                            refused.insert(earlier.id);
+                        }
+                        Err(e) => {
+                            // it does not: the earlier one is back as it stood
+                            self.put_at(place, earlier);
+                            if !e.routine_at_restore() {
+                                refused.insert(txid(&tx));
+                            }
+                        }
+                    }
+                }
+                Err(e) if e.routine_at_restore() => {}
+                Err(_) => {
+                    refused.insert(txid(&tx));
+                }
             }
         }
-        (restored, dropped)
+        (restored, refused.len())
+    }
+
+    /// Where the pending tx of `sender` at `nonce` stands in the queue, if the pool holds one.
+    /// One pass over the queue, no hash.
+    fn place_of(&self, sender: &AccountId, nonce: u64) -> Option<usize> {
+        self.q.iter().position(|p| p.tx.sender == *sender && p.tx.nonce == nonce)
+    }
+
+    /// Take the pending tx at `place` out of the queue, the indexes and the counters
+    /// ([`unindex`](Self::unindex)), and hand it back with what the pool kept beside it.
+    fn take_at(&mut self, place: usize) -> Option<Pending> {
+        let p = self.q.remove(place)?;
+        self.unindex(&p);
+        Some(p)
+    }
+
+    /// Put a tx that [`take_at`](Self::take_at) took out back at `place`, with the txid, the
+    /// size, the link cost and the quota mark it was indexed with: the queue, the indexes and
+    /// the counters are then what they were before it was taken.
+    fn put_at(&mut self, place: usize, p: Pending) {
+        self.push(p.tx, p.id, p.size, p.links, p.unchecked_proof);
+        self.move_last_to(place);
+    }
+
+    /// Move the queue's last tx to `place`; the txs that stood from `place` on stand one
+    /// further back, in their order.
+    fn move_last_to(&mut self, place: usize) {
+        if place >= self.q.len() {
+            return;
+        }
+        if let Some(last) = self.q.pop_back() {
+            self.q.insert(place, last);
+        }
     }
 
     /// Index and queue an admitted or restored tx, with its txid and encoded size; the byte
     /// totals grow by `size`. v0.19.13: `unchecked_proof` — a pool tx that carries a proof
-    /// nothing verified — also enters the quota of such txs.
-    fn push(&mut self, tx: SignedTx, id: [u8; 32], size: usize, unchecked_proof: bool) {
+    /// nothing verified — also enters the quota of such txs. `links` — the settle's link cost
+    /// as the door computed it, 0 for every other tx — is kept beside the tx and added to the
+    /// pool's pending settlement links: the one place that counter rises.
+    fn push(&mut self, tx: SignedTx, id: [u8; 32], size: usize, links: u64, unchecked_proof: bool) {
         self.ids.insert(id);
         self.keys.insert((tx.sender, tx.nonce), tx.next_auth);
         if let Tx::ShieldedSpend { nullifier, .. } = &tx.payload {
@@ -1626,11 +1906,19 @@ impl Mempool {
             self.unchecked_proof_bytes = self.unchecked_proof_bytes.saturating_add(size);
             self.unchecked_proof_senders.insert(tx.sender);
         }
-        self.q.push_back(Pending { tx, id, size, unchecked_proof });
+        self.settle_links_pending = self.settle_links_pending.saturating_add(links);
+        self.q.push_back(Pending { tx, id, size, unchecked_proof, links });
     }
 
     /// Unindex a tx leaving the queue: its stored txid and size; the byte totals shrink
-    /// by its size, and a sender with nothing left pending leaves the per-sender map.
+    /// by its size, and a sender with nothing left pending leaves the per-sender map. Its
+    /// stored link cost leaves the pool's pending settlement links: the one place that counter
+    /// falls, and every way out of the pool comes through here — an applied slot and a refused
+    /// tx's identical copy ([`remove_included`](Self::remove_included),
+    /// [`remove_refused`](Self::remove_refused)), a tx no block can carry (state.rs
+    /// `build_batch`, through `remove_included`), the run behind a refused tx
+    /// ([`note_block`](Self::note_block)) and, at a start, a tx that a later one of the list
+    /// takes the place of ([`restore_admitted`](Self::restore_admitted)).
     fn unindex(&mut self, p: &Pending) {
         self.ids.remove(&p.id);
         self.keys.remove(&(p.tx.sender, p.tx.nonce));
@@ -1649,6 +1937,8 @@ impl Mempool {
             self.unchecked_proof_bytes = self.unchecked_proof_bytes.saturating_sub(p.size);
             self.unchecked_proof_senders.remove(&p.tx.sender);
         }
+        // the links it was indexed with come back to the budget of pending settlement links
+        self.settle_links_pending = self.settle_links_pending.saturating_sub(p.links);
     }
 
     /// C2.2: commit-time prune. One O(mempool) pass with O(1) membership tests
@@ -1708,8 +1998,9 @@ pub fn stealth_ct_over_cap(tx: &SignedTx) -> Option<usize> {
 }
 
 /// v0.19.13: a `MintToPool` / `ShieldedSpend` that carries a proof of its own. (A proof-less
-/// one is covered by a bundle's aggregate; it reaches a pool only through the bundle door's
-/// dry run and is not held to the quota of pool txs with an unverified proof.)
+/// one is covered by a bundle's aggregate; it reaches a pool through the bundle door's dry
+/// run, or at a start from a list that holds one, and is not held to the quota of pool txs
+/// with an unverified proof.)
 pub(crate) fn carries_pool_proof(tx: &SignedTx) -> bool {
     matches!(&tx.payload, Tx::MintToPool { proof, .. } | Tx::ShieldedSpend { proof, .. } if !proof.is_empty())
 }
@@ -1867,6 +2158,62 @@ pub(crate) mod test_fixtures {
             .expect("mini genesis")
     }
 
+    /// `mini_chain(n)` (`n` at least 2) with one open PayWord channel on it: account 1 funds a
+    /// root mandate and opens a channel of `max_steps` links to account 2 (block 1, account 1's
+    /// nonces 0 and 1), and the channel's settled step is then put at `settled` — the number
+    /// the door and the proposer cost a settle from. `max_steps` above
+    /// `hk_state::MAX_CHANNEL_STEPS` is the shape of a channel opened before the height of
+    /// the consensus cap (a genesis state never reaches that height). The door hashes no word,
+    /// so the tip is any value and a settle built on this chain carries any word. Returns the
+    /// chain — at height 1, account 1 at nonce 2, every other account at nonce 0 — and the
+    /// channel's id.
+    pub(crate) fn chain_with_channel(n: u8, max_steps: u32, settled: u32) -> (hk_state::State, H256) {
+        let accounts = (1..=n)
+            .map(|i| hk_state::GenesisAccount { id: acct(i), auth_commit: commit_at(&seed(i), 0) })
+            .collect();
+        // every account holds 1,000 of ASSET; account 1 holds the channel's escrow beside it
+        // (unit price 1 × `max_steps`)
+        let escrow = max_steps as Amount;
+        let alloc: Vec<(AccountId, H256, Amount)> =
+            (1..=n).map(|i| (acct(i), ASSET, if i == 1 { 1_000 + escrow } else { 1_000 })).collect();
+        let mut chain =
+            hk_state::State::from_genesis(&hk_state::Genesis { time: 0, accounts, alloc, fee: None, assets: vec![] })
+                .expect("channel genesis");
+        let mandate = H256([0xA0; 32]);
+        let tip = H256([0xD0; 32]);
+        // the open is account 1's nonce 1 (the root mandate is its nonce 0)
+        let id = hk_state::State::derive_channel_id(&acct(1), &acct(2), &tip, 1);
+        let block = vec![
+            sign_at(1, 0, Tx::MandateCreate {
+                id: mandate,
+                parent: None,
+                holder: acct(1),
+                asset: ASSET,
+                rate_per_sec: 0,
+                buffer_max: escrow,
+                per_tx_max: escrow,
+                initial_buffer: escrow,
+                expiry: 1_000_000,
+                tier: 0,
+            }),
+            sign_at(1, 1, Tx::ChannelOpen {
+                id,
+                mandate,
+                payee: acct(2),
+                asset: ASSET,
+                tip,
+                unit_price: 1,
+                max_steps,
+                expiry: 1_000_000,
+            }),
+        ];
+        for r in chain.apply_block(1, 0, &block).expect("block 1 applies") {
+            assert!(r.result.is_ok(), "tx {} refused at apply: {:?}", r.index, r.result);
+        }
+        chain.channels.get_mut(&id).expect("the channel is open").state.highest_step_settled = u64::from(settled);
+        (chain, id)
+    }
+
     /// The genesis pool's first anchor (the empty-tree root `from_genesis` seals) — or, on a
     /// chain that has applied blocks, its latest sealed anchor; recent either way.
     pub(crate) fn anchor(chain: &hk_state::State) -> H256 {
@@ -2022,6 +2369,8 @@ mod tests {
         // and no pending bytes, in all or per sender
         assert_eq!(mp.bytes, 0);
         assert!(mp.sender_bytes.is_empty());
+        // and no pending settlement links
+        assert_eq!(mp.settle_links_pending, 0);
     }
 
     #[test]
@@ -2174,8 +2523,8 @@ mod tests {
 
     #[test]
     fn insert_unchecked_suppresses_duplicates_and_indexes() {
-        // The restore path takes what the WAL/snapshot holds without re-checking —
-        // every frame there passed the door when it was written.
+        // The tests' own way into the pool (no build of the node has it): a frame is indexed
+        // without the door's checks, and a second copy is suppressed.
         let mut mp = Mempool::new(8);
         let tx = unsigned_transfer(1, 5);
         assert!(mp.insert_unchecked(tx.clone()));
@@ -2992,11 +3341,12 @@ mod tests {
         assert_eq!(batch.encode().len(), 32 + 8 + sum + 8 + 8 + 1000);
     }
 
-    /// Both restore paths drop a pending tx the field and size rules refuse and keep the
-    /// good ones — the snapshot's pool through `restore_unchecked` (no chain checks, as before)
-    /// and the WAL, written and read back by a real `NodeStore`, through `restore_admitted` (the
-    /// live door, as before). KILL: drop the `field_bounds` call from either and the refused
-    /// frames come back into the pool.
+    /// The restore at start drops a pending tx the field and size rules refuse and keeps the
+    /// good ones — the frames of the mempool log, written and read back by a real `NodeStore`,
+    /// through `restore_admitted` (the door) — and so does the tests' own way into the pool,
+    /// `restore_unchecked` (no chain checks). KILL: drop the `field_bounds` call from
+    /// `restore_unchecked`, or from both `restore_admitted` and `envelope_verdict`, and the
+    /// refused frames come back into the pool.
     #[test]
     fn restore_drops_pending_txs_the_rules_refuse() {
         let chain = mini_chain(2);
@@ -3022,7 +3372,7 @@ mod tests {
             stealth_ct: vec![],
         };
         assert!(tx_encoded_len(&oversize) > MAX_TX_BYTES);
-        // the snapshot path: the good tx inserted unchecked, the three others dropped and counted
+        // the tests' own way in: the good tx inserted unchecked, the three others dropped and counted
         let mut mp = Mempool::new(16);
         let image = vec![bad_symbol.clone(), good.clone(), long_destination.clone(), oversize];
         assert_eq!(mp.restore_unchecked(image), (1, 3));
@@ -3030,7 +3380,7 @@ mod tests {
         assert!(mp.ids.contains(&txid(&good)));
         // a duplicate is still suppressed, and counted as neither
         assert_eq!(mp.restore_unchecked(vec![good.clone()]), (0, 0));
-        // the WAL path: the frames as `wal_append` wrote them, replayed through the door
+        // the restore at start: the frames as `wal_append` wrote them, judged by the door
         let home = std::env::temp_dir().join(format!(
             "hk-wal-restore-{}-{}",
             std::process::id(),
@@ -3096,10 +3446,11 @@ mod tests {
     /// v0.19.12: the pool's byte caps. The running totals follow every way a tx
     /// enters or leaves the pool — admission through each door, the commit prunes (applied and
     /// refused) — and admission past the pool's byte cap or the sender's quota is refused with
-    /// "retry later", nothing indexed; both restore paths stop at the same caps and count those
-    /// drops. KILL: drop `byte_room` or `sender_room` from `gate_with_id` (the over-cap tx
+    /// "retry later", nothing indexed; the restore at start and the tests' own way into the pool
+    /// stop at the same caps and count those drops.
+    /// KILL: drop `byte_room` or `sender_room` from `gate_with_id` (the over-cap tx
     /// admits), subtract nothing in `unindex` (the totals stay up after the prunes and the next
-    /// admission is refused), or let `insert_restored` skip a cap (the snapshot restore keeps a
+    /// admission is refused), or let `insert_restored` skip a cap (the unchecked insert keeps a
     /// fourth tx).
     #[test]
     fn the_pool_holds_its_byte_caps_through_admission_prune_and_restore() {
@@ -3157,8 +3508,8 @@ mod tests {
         assert_eq!((mp.len(), mp.bytes), (0, 0));
         assert!(mp.sender_bytes.is_empty());
         assert_nothing_indexed(&mp);
-        // both restore paths stop at the same caps and count those drops: account 1's third tx
-        // (its quota) and account 3's (the pool's bytes)
+        // the restore at start and the tests' own way in stop at the same caps and count those
+        // drops: account 1's third tx (its quota) and account 3's (the pool's bytes)
         let frames = vec![transfer(1, 0), transfer(1, 1), transfer(1, 2), transfer(2, 0), transfer(3, 0)];
         let mut snap = caps();
         assert_eq!(snap.restore_unchecked(frames.clone()), (3, 2));
@@ -3203,7 +3554,7 @@ mod tests {
 
 /// v0.19.13: the memory of refused txids, the run behind a refused tx, one sender's share of a
 /// block, the door's fee and amount checks, the proof wait, the quota of pool txs with an
-/// unverified proof, and the restore paths. The commit path's part is driven as state.rs
+/// unverified proof, and the restore at start. The commit path's part is driven as state.rs
 /// tests of the commit prune drive it — blocks applied through `State::apply_block` on the shared fixture,
 /// then `commit_prune_sets` and `CommitPrune::{prune_mempool, note_pool}`, the code
 /// `apply_batch_to_chain` calls — and the proposer's through `Mempool::selectable` and
@@ -3289,7 +3640,7 @@ mod v0_19_13_tests {
         assert_eq!(mp.selectable(chain.height).count(), 1);
         assert_eq!(mp.remove_included(&[(acct(1), 0)]), 1);
         // a remembered tx is not offered to the proposer either, nor its sender's txs behind
-        // it (put back here without the door, as the snapshot's pool is)
+        // it (put back here without the door, by the tests' own way into the pool)
         assert!(mp.insert_unchecked(t.clone()) && mp.insert_unchecked(transfer(1, 1)) && mp.insert_unchecked(transfer(2, 0)));
         assert_eq!(mp.selectable(chain.height).map(|t| (t.sender, t.nonce)).collect::<Vec<_>>(), vec![(acct(2), 0)]);
         assert_eq!(select_batch_txs_sized(&chain, mp.selectable(chain.height), 1024, 0, 0).picked.len(), 1);
@@ -3701,12 +4052,13 @@ mod v0_19_13_tests {
         assert_eq!((mp.unchecked_proof_bytes, mp.unchecked_proof_senders.len()), (counted, 2));
     }
 
-    /// Both restore paths hold a restored pool tx to the quota of unverified proofs and verify
-    /// nothing, also on a node that has a verifier; the WAL replay refuses what the door
-    /// refuses (here a transfer the balance does not cover) and counts the quota's drop with
-    /// the caps'.
-    /// Caught mutant: let `insert_restored` skip the quota (the snapshot path keeps the sender's second
-    /// pool tx), or verify at restore (the verifier is called).
+    /// The restore at start holds a restored pool tx to the quota of unverified proofs and
+    /// verifies nothing, also on a node that has a verifier; it refuses what the door refuses
+    /// (here a transfer the balance does not cover) and counts that tx and the quota's drop.
+    /// The tests' own way into the pool keeps the same quota.
+    /// Caught mutant: let `insert_restored` skip the quota (the unchecked insert keeps the sender's
+    /// second pool tx), verify at restore (the verifier is called), or count only the caps'
+    /// refusals at the restore (the uncovered transfer is not counted).
     #[test]
     fn restore_admits_by_the_doors_rules_and_verifies_no_proof() {
         let chain = mini_chain(3);
@@ -3717,30 +4069,28 @@ mod v0_19_13_tests {
         let good = transfer(3, 0);
         let frames = vec![first.clone(), second, uncovered, good];
         let verifier = std::sync::Arc::new(EchoVerifier::default());
-        // the WAL: replayed through the door's rules
+        // the restore at start: judged by the door's rules; the sender's second pool tx (the
+        // quota) and the uncovered transfer (the balance) are refused and counted
         let mut wal = Mempool::new(16);
         wal.set_proof_verifier(verifier.clone());
-        assert_eq!(wal.restore_admitted(frames.clone(), &chain), (2, 1));
+        assert_eq!(wal.restore_admitted(frames.clone(), &chain), (2, 2));
         assert_eq!(wal.iter().map(|t| (t.sender, t.nonce)).collect::<Vec<_>>(), vec![(acct(1), 0), (acct(3), 0)]);
         assert_eq!((wal.unchecked_proof_bytes, wal.unchecked_proof_senders.len()), (tx_encoded_len(&first), 1));
-        // the snapshot's pool: no chain checks, the same quota
+        // the tests' own way in: no chain checks, the same quota
         let mut snap = Mempool::new(16);
         snap.set_proof_verifier(verifier.clone());
         assert_eq!(snap.restore_unchecked(frames), (3, 1));
         assert_eq!((snap.unchecked_proof_bytes, snap.unchecked_proof_senders.len()), (tx_encoded_len(&first), 1));
-        // neither path verified anything
+        // neither verified anything
         assert_eq!(verifier.calls(), 0);
-        // the snapshot path reads no chain; the WAL replay that follows it at start judges
-        // what it put back by the door's fee and amount checks: the uncovered transfer leaves
-        assert_eq!(snap.restore_admitted(Vec::<SignedTx>::new(), &chain), (0, 1));
-        assert_eq!(snap.iter().map(|t| (t.sender, t.nonce)).collect::<Vec<_>>(), vec![(acct(1), 0), (acct(3), 0)]);
-        // the replay goes through the door's memory as well: a pool that noted a live commit
-        // and a failed proof takes neither the refused txid nor that sender's pool tx back
+        // the restore goes through the door's memory as well: a pool that noted a live commit
+        // and a failed proof takes neither the refused txid nor that sender's pool tx back,
+        // and counts both
         let mut noted = Mempool::new(16);
         let refused = RefusedTx { sender: acct(3), nonce: 0, id: txid(&transfer(3, 0)), pool_proof: false };
         assert_eq!(noted.note_block(1, &chain, &[refused], &[]), 0);
         noted.note_refused_proof(acct(1), [0xF1; 32], true, chain.height);
-        assert_eq!(noted.restore_admitted(vec![first, transfer(3, 0), transfer(2, 0)], &chain), (1, 0));
+        assert_eq!(noted.restore_admitted(vec![first, transfer(3, 0), transfer(2, 0)], &chain), (1, 2));
         assert_eq!(noted.iter().map(|t| (t.sender, t.nonce)).collect::<Vec<_>>(), vec![(acct(2), 0)]);
     }
 
@@ -3817,8 +4167,8 @@ mod v0_19_13_tests {
     }
 
     /// The door's amount checks. A zero amount — a `Transfer`'s or a `MintToPool`'s — is refused
-    /// by the tx's own bytes, before any hash, at any nonce, in apply's words, and both restore
-    /// paths drop one. A `MintToPool` whose value the balance does not cover is refused like a
+    /// by the tx's own bytes, before any hash, at any nonce, in apply's words, and the restore
+    /// at start drops one. A `MintToPool` whose value the balance does not cover is refused like a
     /// `Transfer`, as the sender's next tx. At a higher nonce no amount is judged: a mint to
     /// itself followed by a transfer of what it mints is admitted, and that transfer alone, as
     /// the sender's next tx, is not.
@@ -3851,7 +4201,7 @@ mod v0_19_13_tests {
         }
         assert_eq!(AdmitError::ZeroAmount.as_str(), hk_state::StateError::ZeroAmount.to_string());
         assert_eq!(AdmitError::ZeroAmount.as_str(), "zero amount");
-        // both restore paths drop one
+        // the restore at start drops one, and so does the tests' own way into the pool
         let zero = sign_at(1, 0, transfer_payload(0));
         assert_eq!(Mempool::new(4).restore_unchecked(vec![zero.clone()]), (0, 1));
         assert_eq!(Mempool::new(4).restore_admitted(vec![zero], &chain), (0, 1));
@@ -3876,5 +4226,824 @@ mod v0_19_13_tests {
         mp.try_admit(spend_it(1), &chain).expect("at a higher nonce the balance is not judged");
         mp.try_admit(mint(ASSET, 5_000, 2), &chain).expect("nor a shield's value");
         assert_eq!(mp.len(), 3);
+    }
+}
+
+/// The pool's budget of pending settlement links, and the pool at start.
+///
+/// The budget: the pool holds at most `MAX_PENDING_SETTLE_LINKS` links of pending settlements,
+/// every entry point asks for room right after the settle caps and gives one answer, a tx that
+/// costs no link is never held to it, and the counter follows every way into and out of the
+/// pool. The start: `restore_admitted` judges every pending tx it is handed as the door judges
+/// a submission, counts what a rule or a cap refuses, once per tx, and counts neither a
+/// duplicate nor a nonce the chain has passed; where the list holds two txs at one nonce, the
+/// later one takes the place when the door admits it with that place free, and the earlier
+/// one is counted. The node's own start (`restore_from_store`: the
+/// snapshot's list, then the mempool log, after the stored blocks) is driven in state.rs
+/// `pool_at_start_tests`.
+///
+/// Run: `cargo test --release --offline --locked -p hk-node settle_budget_and_start -- --nocapture`
+#[cfg(test)]
+mod settle_budget_and_start_tests {
+    use super::test_fixtures::*;
+    use super::*;
+    use crate::state::select_batch_txs_sized;
+
+    /// One block's link budget and the consensus cap on one settle's climb, as step numbers.
+    const BUDGET: u32 = MAX_SETTLE_LINKS_PER_BLOCK as u32;
+    const CAP: u32 = MAX_SETTLE_DELTA as u32;
+
+    /// `n` accounts and a channel on which a settle to the last step costs one whole block's
+    /// budget: the channel is as long as the budget, and settled up to one cap below its end.
+    fn chain_for_whole_budget_settles(n: u8) -> (hk_state::State, H256) {
+        let (chain, id) = chain_with_channel(n, BUDGET, BUDGET - CAP);
+        assert_eq!(settle_cost(&chain, &id, BUDGET), MAX_SETTLE_LINKS_PER_BLOCK);
+        (chain, id)
+    }
+
+    /// A settle of channel `id` to `step`, signed by account `sender` at `nonce`. The door
+    /// hashes no word, so the word is any value.
+    fn settle(sender: u8, nonce: u64, id: H256, step: u32) -> SignedTx {
+        sign_at(sender, nonce, Tx::ChannelSettle { id, word: H256([0xBB; 32]), step })
+    }
+
+    /// What the pool's byte and link counters must equal: the sums over what is pending.
+    fn sums(mp: &Mempool) -> (usize, u64) {
+        (mp.q.iter().map(|p| p.size).sum(), mp.q.iter().map(|p| p.links).sum())
+    }
+
+    /// The door's own cost function summed over the pending txs, against `chain`.
+    fn cost_of_the_pool(mp: &Mempool, chain: &hk_state::State) -> u64 {
+        mp.iter()
+            .map(|t| match &t.payload {
+                Tx::ChannelSettle { id, step, .. } => settle_cost(chain, id, *step),
+                _ => 0,
+            })
+            .sum()
+    }
+
+    fn slots(mp: &Mempool) -> Vec<(AccountId, u64)> {
+        mp.iter().map(|t| (t.sender, t.nonce)).collect()
+    }
+
+    /// The answer to a settle that would take the pending links past the budget.
+    fn the_budget_is_full() -> AdmitError {
+        AdmitError::SettleBudgetFull
+    }
+
+    /// A pool whose budget is full: eight settles of one block's budget each, from accounts
+    /// 3 to 10.
+    fn pool_with_a_full_budget(chain: &hk_state::State, id: H256) -> Mempool {
+        let mut mp = Mempool::new(64);
+        for sender in 3..=10u8 {
+            mp.try_admit(settle(sender, 0, id, BUDGET), chain).expect("a settle inside the budget is admitted");
+        }
+        assert_eq!(mp.settle_links_pending, MAX_PENDING_SETTLE_LINKS);
+        mp
+    }
+
+    /// What each entry point answers for `tx`: the plain admission, the two forms that take a
+    /// txid (with the form that compares the doors beside them) and the precheck. For a tx
+    /// that all of them refuse, nothing is indexed on the way.
+    fn every_entry_point(mp: &mut Mempool, tx: &SignedTx, chain: &hk_state::State) -> Vec<Result<(), AdmitError>> {
+        let (id, verdict) = (txid(tx), Mempool::envelope_verdict(tx));
+        vec![
+            mp.try_admit(tx.clone(), chain).map(|_| ()),
+            mp.try_admit_verified(tx.clone(), chain, &verdict).map(|_| ()),
+            mp.try_admit_verified_with_id(tx.clone(), id, chain, &verdict).map(|_| ()),
+            mp.try_admit_proof_checked_with_id(tx.clone(), id, chain, &verdict).map(|_| ()),
+            mp.precheck_with_id(tx, &id, chain, &verdict),
+        ]
+    }
+
+    /// Settles of one block's budget each, from distinct senders: the eighth is admitted and
+    /// the ninth is answered "send this one again in a few blocks", a capacity answer, with
+    /// nothing indexed. The budget is counted in links: with seven budgets and one link
+    /// pending, a settle of one link less than a budget is admitted and a whole one is not.
+    /// Caught mutant: hold the budget against one block's links instead of eight (the second
+    /// settle is refused), leave `settle_room` out of the settle gate (the ninth is admitted),
+    /// or compare with `>=` (the eighth is refused).
+    #[test]
+    fn the_pool_holds_eight_blocks_of_settlement_links_and_no_more() {
+        assert_eq!(MAX_PENDING_SETTLE_LINKS, 8 * MAX_SETTLE_LINKS_PER_BLOCK);
+        let one = MAX_SETTLE_LINKS_PER_BLOCK;
+        let (chain, id) = chain_for_whole_budget_settles(12);
+        let mut mp = Mempool::new(64);
+        for (i, sender) in (3..=10u8).enumerate() {
+            mp.try_admit(settle(sender, 0, id, BUDGET), &chain).expect("the first eight are admitted");
+            assert_eq!(mp.settle_links_pending, (i as u64 + 1) * one);
+        }
+        assert_eq!(mp.settle_links_pending, MAX_PENDING_SETTLE_LINKS);
+        // the ninth, and a settle of a single link on a channel the chain does not know
+        assert_eq!(mp.try_admit(settle(11, 0, id, BUDGET), &chain), Err(the_budget_is_full()));
+        let unknown = H256([0xEE; 32]);
+        assert_eq!(settle_cost(&chain, &unknown, 1), 1);
+        assert_eq!(mp.try_admit(settle(11, 0, unknown, 1), &chain), Err(the_budget_is_full()));
+        // nothing of a refused settle is indexed
+        assert_eq!(mp.len(), 8);
+        assert!(!mp.keys.contains_key(&(acct(11), 0)));
+        assert_eq!((mp.bytes, mp.settle_links_pending), sums(&mp));
+        assert_eq!(mp.settle_links_pending, cost_of_the_pool(&mp, &chain));
+        // the answer a wallet reads, and its kind
+        assert_eq!(
+            the_budget_is_full().as_str(),
+            "the pool holds as many settlements as eight blocks carry: send this one again in a few blocks"
+        );
+        assert!(the_budget_is_full().is_capacity());
+        // counted in links: seven budgets and one link pending
+        assert_eq!(mp.remove_included(&[(acct(3), 0)]), 1);
+        mp.try_admit(settle(11, 0, unknown, 1), &chain).expect("one link fits once a settle left");
+        assert_eq!(mp.settle_links_pending, 7 * one + 1);
+        assert_eq!(mp.try_admit(settle(12, 0, id, BUDGET), &chain), Err(the_budget_is_full()));
+        assert_eq!(mp.settle_links_pending, 7 * one + 1, "a refused settle adds no link");
+        mp.try_admit(settle(12, 0, id, BUDGET - 1), &chain).expect("a settle that fills the budget exactly is admitted");
+        assert_eq!(mp.settle_links_pending, MAX_PENDING_SETTLE_LINKS);
+        assert_eq!((mp.bytes, mp.settle_links_pending), sums(&mp));
+        // nine pending txs: the settles hold a small part of the pool's count
+        assert_eq!(mp.len(), 9);
+    }
+
+    /// With the budget full, every entry point refuses the same settle with the same reason
+    /// and indexes nothing. The question sits right after the settle caps: it is asked before
+    /// the account, the key and the signature are, a settle past the delta cap keeps the cap's
+    /// reason, and a copy of a pending settle keeps the duplicate's. Once a settle has left,
+    /// the precheck and the admission take the same settle.
+    /// Caught mutant: leave the settle gate's room check out of one entry point (that entry
+    /// point admits the ninth, or answers with a later reason), or ask it after `check_gated`
+    /// (the settle with a changed signature byte is answered `BadSignature`).
+    #[test]
+    fn every_entry_point_refuses_a_settle_past_the_budget_with_the_same_reason() {
+        let (chain, id) = chain_for_whole_budget_settles(12);
+        let mut mp = pool_with_a_full_budget(&chain, id);
+        let full = the_budget_is_full();
+        let ninth = settle(11, 0, id, BUDGET);
+        assert_eq!(every_entry_point(&mut mp, &ninth, &chain), vec![Err(full.clone()); 5]);
+        // and the restore at start, which counts it
+        assert_eq!(mp.restore_admitted(vec![ninth.clone()], &chain), (0, 1));
+        // before the signature and before the account
+        let mut changed_signature = ninth.clone();
+        changed_signature.sig[0] ^= 1;
+        assert_eq!(every_entry_point(&mut mp, &changed_signature, &chain), vec![Err(full.clone()); 5]);
+        let unknown_sender = settle(99, 0, id, BUDGET);
+        assert_eq!(every_entry_point(&mut mp, &unknown_sender, &chain), vec![Err(full.clone()); 5]);
+        // after the settle caps: past the delta cap, the cap's reason
+        let far = settle(11, 0, H256([0xEE; 32]), CAP + 1);
+        let too_far = AdmitError::SettleDeltaTooLarge { delta: u64::from(CAP) + 1 };
+        assert_eq!(every_entry_point(&mut mp, &far, &chain), vec![Err(too_far); 5]);
+        // after the map checks: a copy of a pending settle is a duplicate
+        let copy = settle(3, 0, id, BUDGET);
+        assert_eq!(every_entry_point(&mut mp, &copy, &chain), vec![Err(AdmitError::DuplicateTx); 5]);
+        // nothing was indexed on the way
+        assert_eq!(mp.len(), 8);
+        assert_eq!((mp.bytes, mp.settle_links_pending), sums(&mp));
+        assert_eq!(mp.settle_links_pending, MAX_PENDING_SETTLE_LINKS);
+        // a settle left: the precheck and the admission take the ninth
+        assert_eq!(mp.remove_included(&[(acct(3), 0)]), 1);
+        let (id9, verdict) = (txid(&ninth), Mempool::envelope_verdict(&ninth));
+        assert_eq!(mp.precheck_with_id(&ninth, &id9, &chain, &verdict), Ok(()));
+        assert_eq!(mp.try_admit_proof_checked_with_id(ninth, id9, &chain, &verdict), Ok(id9));
+        assert_eq!(mp.settle_links_pending, MAX_PENDING_SETTLE_LINKS);
+    }
+
+    /// A settle gives its links back by every way out of the pool: its slot applied in a
+    /// block, its identical copy refused in a block, dropped by its slot as the proposer drops
+    /// a tx no block can carry, and leaving with the run behind a refused tx of its sender.
+    /// After each the counter equals the sum over what is still pending, at an empty pool it
+    /// is 0, and the emptied pool takes eight whole budgets again.
+    /// Caught mutant: subtract nothing in `unindex` (the counter stays up and the refill stops
+    /// after four settles), or skip `unindex` on one way out.
+    #[test]
+    fn a_settle_that_leaves_the_pool_gives_its_links_back() {
+        let one = MAX_SETTLE_LINKS_PER_BLOCK;
+        let (chain, id) = chain_for_whole_budget_settles(12);
+        let mut mp = Mempool::new(64);
+        let (s3, s4, s5) = (settle(3, 0, id, BUDGET), settle(4, 0, id, BUDGET), settle(5, 0, id, BUDGET));
+        // account 6: a transfer, and a settle behind it
+        let (ahead, s6) = (transfer(6, 0), settle(6, 1, id, BUDGET));
+        for tx in [&s3, &s4, &s5, &ahead, &s6] {
+            mp.try_admit(tx.clone(), &chain).expect("admits");
+        }
+        assert_eq!(mp.settle_links_pending, 4 * one);
+        assert_eq!((mp.bytes, mp.settle_links_pending), sums(&mp));
+        // applied in a block: the slot is pruned
+        assert_eq!(mp.remove_included(&[(acct(3), 0)]), 1);
+        assert_eq!(mp.settle_links_pending, 3 * one);
+        assert_eq!((mp.bytes, mp.settle_links_pending), sums(&mp));
+        // refused in a block: the identical pending copy is pruned
+        assert_eq!(mp.remove_refused(&[((acct(4), 0), txid(&s4))]), 1);
+        assert_eq!(mp.settle_links_pending, 2 * one);
+        assert_eq!((mp.bytes, mp.settle_links_pending), sums(&mp));
+        // dropped by its slot, as the proposer drops a pending tx no block can carry
+        assert_eq!(mp.remove_included(&[(acct(5), 0)]), 1);
+        assert_eq!(mp.settle_links_pending, one);
+        assert_eq!((mp.bytes, mp.settle_links_pending), sums(&mp));
+        // a block refused account 6's transfer: the commit prunes it, and the settle behind
+        // it leaves with the run
+        assert_eq!(mp.remove_refused(&[((acct(6), 0), txid(&ahead))]), 1);
+        assert_eq!(mp.settle_links_pending, one);
+        let refused = RefusedTx { sender: acct(6), nonce: 0, id: txid(&ahead), pool_proof: false };
+        assert_eq!(mp.note_block(chain.height + 1, &chain, &[refused], &[]), 1);
+        // an empty pool: no pending links
+        assert_eq!((mp.len(), mp.bytes, mp.settle_links_pending), (0, 0, 0));
+        // and nothing was lost on the way out: eight whole budgets fit again, a ninth does not
+        for sender in 3..=10u8 {
+            mp.try_admit(settle(sender, 0, id, BUDGET), &chain).expect("the emptied pool takes eight again");
+        }
+        assert_eq!(mp.try_admit(settle(11, 0, id, BUDGET), &chain), Err(the_budget_is_full()));
+        assert_eq!((mp.bytes, mp.settle_links_pending), sums(&mp));
+    }
+
+    /// With the budget full, a transfer is admitted through the admitting entry points and is
+    /// in the next batch this node builds, beside the one pending settle that fills the
+    /// block's link budget; the other seven settles wait. The pool's count is far below its
+    /// cap.
+    /// Caught mutant: ask `settle_room` for every tx with the cost of a whole budget, or refuse
+    /// every admission while the budget is full (the transfers are refused).
+    #[test]
+    fn held_settles_do_not_keep_a_transfer_out() {
+        let (chain, id) = chain_for_whole_budget_settles(12);
+        let mut mp = pool_with_a_full_budget(&chain, id);
+        assert_eq!(mp.try_admit(settle(11, 0, id, BUDGET), &chain), Err(the_budget_is_full()));
+        let (t11, t12) = (transfer(11, 0), transfer(12, 0));
+        mp.try_admit(t11, &chain).expect("a transfer is admitted with the settle budget full");
+        let (id12, verdict) = (txid(&t12), Mempool::envelope_verdict(&t12));
+        assert_eq!(mp.precheck_with_id(&t12, &id12, &chain, &verdict), Ok(()));
+        mp.try_admit_verified_with_id(t12, id12, &chain, &verdict).expect("through the form that takes a txid too");
+        assert_eq!(mp.settle_links_pending, MAX_PENDING_SETTLE_LINKS, "a transfer adds no link");
+        // the next batch: the first settle fills the block's link budget, the transfers ride
+        let pick = select_batch_txs_sized(&chain, mp.selectable(chain.height), 1024, 0, 0);
+        let picked: Vec<(AccountId, u64)> = pick.picked.iter().map(|t| (t.sender, t.nonce)).collect();
+        assert_eq!(picked, vec![(acct(3), 0), (acct(11), 0), (acct(12), 0)]);
+        assert_eq!(pick.held, 7);
+        // ten pending txs in a pool that holds 8,192
+        assert_eq!(mp.len(), 10);
+        assert!(mp.len() * 100 < DEFAULT_CAP);
+    }
+
+    /// A settle that costs no link — to a step the chain has passed, or past the channel's
+    /// end: apply refuses each before it hashes a link — is admitted with the budget full,
+    /// through every admitting entry point, adds nothing to the counter and takes nothing
+    /// from it when it leaves.
+    /// Caught mutant: refuse every `ChannelSettle` while the budget is full, or index a settle
+    /// with its step instead of its cost (the counter passes the budget and the sums differ).
+    #[test]
+    fn a_zero_cost_settle_is_not_counted() {
+        let (chain, id) = chain_for_whole_budget_settles(12);
+        let mut mp = pool_with_a_full_budget(&chain, id);
+        let passed = settle(11, 0, id, BUDGET - CAP);
+        let past_the_end = settle(12, 0, id, BUDGET + 1);
+        assert_eq!((settle_cost(&chain, &id, BUDGET - CAP), settle_cost(&chain, &id, BUDGET + 1)), (0, 0));
+        mp.try_admit(passed, &chain).expect("a settle that costs no link is admitted with the budget full");
+        let (id12, verdict) = (txid(&past_the_end), Mempool::envelope_verdict(&past_the_end));
+        assert_eq!(mp.precheck_with_id(&past_the_end, &id12, &chain, &verdict), Ok(()));
+        mp.try_admit_verified_with_id(past_the_end, id12, &chain, &verdict).expect("through the form that takes a txid too");
+        assert_eq!(mp.len(), 10);
+        assert_eq!(mp.settle_links_pending, MAX_PENDING_SETTLE_LINKS);
+        assert_eq!((mp.bytes, mp.settle_links_pending), sums(&mp));
+        assert_eq!(mp.settle_links_pending, cost_of_the_pool(&mp, &chain));
+        // they leave: the counter stays where the eight settles put it
+        assert_eq!(mp.remove_included(&[(acct(11), 0), (acct(12), 0)]), 2);
+        assert_eq!(mp.settle_links_pending, MAX_PENDING_SETTLE_LINKS);
+        assert_eq!((mp.bytes, mp.settle_links_pending), sums(&mp));
+    }
+
+    /// The counter never counts less than the pending settles cost. A pending settle is kept
+    /// with the cost the door computed when it entered; when the chain's settled step passes
+    /// it, it costs nothing any more, the counter still holds its links, and they come back
+    /// when it leaves the pool.
+    /// Caught mutant: give back, when a tx leaves, anything but the links it was indexed with.
+    #[test]
+    fn the_counter_never_counts_less_than_the_pending_settles_cost() {
+        let (mut chain, id) = chain_for_whole_budget_settles(4);
+        let mut mp = Mempool::new(16);
+        let step = BUDGET - CAP + 5;
+        mp.try_admit(settle(3, 0, id, step), &chain).expect("admits");
+        mp.try_admit(transfer(4, 0), &chain).expect("admits");
+        assert_eq!(mp.settle_links_pending, u64::from(step));
+        assert_eq!(mp.settle_links_pending, cost_of_the_pool(&mp, &chain));
+        // another settle of the channel landed: the chain's settled step passed the pending one
+        chain.channels.get_mut(&id).expect("the channel").state.highest_step_settled = u64::from(step) + 1;
+        assert_eq!(cost_of_the_pool(&mp, &chain), 0);
+        assert_eq!(mp.settle_links_pending, u64::from(step), "the stored cost stands until the tx leaves");
+        assert!(mp.settle_links_pending >= cost_of_the_pool(&mp, &chain));
+        assert_eq!((mp.bytes, mp.settle_links_pending), sums(&mp));
+        assert_eq!(mp.remove_included(&[(acct(3), 0)]), 1);
+        assert_eq!(mp.settle_links_pending, 0);
+        assert_eq!((mp.bytes, mp.settle_links_pending), sums(&mp));
+    }
+
+    /// The numbers of a start: a list with one changed signature byte, one duplicate and one
+    /// nonce the chain has passed restores the two good txs and counts one refusal. The
+    /// duplicate and the passed nonce are counted nowhere. When both sources hold the list,
+    /// the refused tx is still counted once.
+    /// Caught mutant: count every refusal (the duplicate and the passed nonce are counted),
+    /// count only the caps' refusals (the changed signature is not counted), or count a refused
+    /// tx at each place the list holds it (the second number is 2).
+    #[test]
+    fn the_start_counts_a_rule_refusal_once_and_neither_a_duplicate_nor_a_passed_nonce() {
+        // block 1 took account 2's nonce 0
+        let mut chain = mini_chain(4);
+        let passed = transfer(2, 0);
+        let receipts = chain.apply_block(1, 0, std::slice::from_ref(&passed)).expect("block 1 applies");
+        assert!(receipts[0].result.is_ok(), "{:?}", receipts[0].result);
+        let good = transfer(1, 0);
+        let next = transfer(2, 1);
+        let mut changed_signature = transfer(3, 0);
+        changed_signature.sig[0] ^= 1;
+        let list = vec![good.clone(), good.clone(), changed_signature.clone(), passed.clone(), next];
+        let mut mp = Mempool::new(16);
+        assert_eq!(mp.restore_admitted(list.clone(), &chain), (2, 1));
+        assert_eq!(slots(&mp), vec![(acct(1), 0), (acct(2), 1)]);
+        assert!(!mp.ids.contains(&txid(&changed_signature)) && !mp.keys.contains_key(&(acct(3), 0)));
+        // the three reasons, as the door gives them
+        assert_eq!(Mempool::new(16).try_admit(changed_signature, &chain), Err(AdmitError::BadSignature));
+        assert_eq!(mp.try_admit(good, &chain), Err(AdmitError::DuplicateTx));
+        assert_eq!(
+            Mempool::new(16).try_admit(passed, &chain),
+            Err(AdmitError::StaleNonce { expected: 1, got: 0 })
+        );
+        // a second tx at a nonce that is taken, one the door admits with the place free: it
+        // takes the place, the pool gains nothing, and the tx that held the place is counted
+        let other_at_the_slot = sign_at(1, 0, transfer_payload(2));
+        assert_eq!(mp.restore_admitted(vec![other_at_the_slot.clone()], &chain), (0, 1));
+        assert_eq!(slots(&mp), vec![(acct(1), 0), (acct(2), 1)]);
+        assert!(mp.ids.contains(&txid(&other_at_the_slot)) && !mp.ids.contains(&txid(&list[0])));
+        // both sources hold the list: the same pool, and the refused tx counted once
+        let mut both = Mempool::new(16);
+        assert_eq!(both.restore_admitted(list.iter().cloned().chain(list.iter().cloned()), &chain), (2, 1));
+        assert_eq!(slots(&both), vec![(acct(1), 0), (acct(2), 1)]);
+        assert_eq!((both.bytes, both.settle_links_pending), sums(&both));
+    }
+
+    /// What the door refuses is not in the pool after a start, and each such tx is counted: a
+    /// tx signed with a key that is not its account's, a settle above one block's link budget,
+    /// the tx behind it (its predecessor is not pending), a tx of an account the chain does
+    /// not know, and a tx past the pool's count cap. The txs the door admits are restored, a
+    /// settle among them with its cost.
+    /// Caught mutant: put the list into the pool without the door (all of it is pending), or
+    /// count only the caps' refusals (the first number pair is `(2, 0)`).
+    #[test]
+    fn the_start_leaves_out_and_counts_what_the_door_refuses() {
+        // a channel opened at the largest step count, settled up to one link past a budget
+        // less a cap: a settle one cap further is inside the delta cap and above the budget
+        let (chain, id) = chain_with_channel(6, u32::MAX, BUDGET - CAP + 1);
+        let not_its_key = sign_as(3, 4, 0, transfer_payload(1));
+        let too_costly = settle(2, 0, id, BUDGET + 1);
+        let behind = transfer(2, 1);
+        let unknown_sender = transfer(77, 0);
+        let good = transfer(5, 0);
+        let kept = settle(6, 0, id, BUDGET - CAP + 2);
+        let list = vec![
+            not_its_key.clone(),
+            too_costly.clone(),
+            behind.clone(),
+            unknown_sender,
+            good.clone(),
+            kept.clone(),
+        ];
+        let mut mp = Mempool::new(16);
+        assert_eq!(mp.restore_admitted(list, &chain), (2, 4));
+        assert_eq!(slots(&mp), vec![(acct(5), 0), (acct(6), 0)]);
+        // the counters are the sums over the restored pool
+        assert_eq!((mp.bytes, mp.settle_links_pending), sums(&mp));
+        assert_eq!(mp.bytes, tx_encoded_len(&good) + tx_encoded_len(&kept));
+        assert_eq!(mp.settle_links_pending, u64::from(BUDGET - CAP + 2));
+        assert_eq!(mp.settle_links_pending, cost_of_the_pool(&mp, &chain));
+        // the reasons, as the door gives them
+        assert_eq!(Mempool::new(16).try_admit(not_its_key, &chain), Err(AdmitError::AuthMismatch));
+        assert_eq!(
+            Mempool::new(16).try_admit(too_costly, &chain),
+            Err(AdmitError::SettleTooCostly { links: MAX_SETTLE_LINKS_PER_BLOCK + 1 })
+        );
+        assert_eq!(Mempool::new(16).try_admit(behind, &chain), Err(AdmitError::NonceGap { got: 1, missing: 0 }));
+        // a pool that is full by count: the tx past the cap is left out and counted
+        let mut small = Mempool::new(1);
+        assert_eq!(small.restore_admitted(vec![good, kept], &chain), (1, 1));
+        assert_eq!(slots(&small), vec![(acct(5), 0)]);
+    }
+
+    /// A sender's three pending txs — a transfer, a settle, a transfer — that the snapshot's
+    /// list and the mempool log both hold come back once each, in nonce order, beside one the
+    /// log alone holds; the byte counters and the link counter equal the sums. The list comes
+    /// first: a log that lacks a predecessor is judged with the list's txs already pending.
+    /// Handed the other way round, the log's txs have no predecessor when they are judged;
+    /// those the list brings afterwards are in the pool and not counted, and the one it does
+    /// not bring is left out and counted.
+    /// Caught mutant: count a duplicate between the sources as a refusal (the second number is
+    /// 3), or keep a second copy (seven pending txs and counters twice the sums).
+    #[test]
+    fn the_snapshots_list_and_the_wal_restore_one_copy_in_nonce_order() {
+        let (chain, id) = chain_for_whole_budget_settles(4);
+        let three = vec![transfer(3, 0), settle(3, 1, id, BUDGET), transfer(3, 2)];
+        let later = transfer(3, 3);
+        let snapshot_list = three.clone();
+        let log: Vec<SignedTx> = three.iter().cloned().chain([later.clone()]).collect();
+        let mut mp = Mempool::new(16);
+        assert_eq!(mp.restore_admitted(snapshot_list.iter().cloned().chain(log.iter().cloned()), &chain), (4, 0));
+        assert_eq!(slots(&mp), vec![(acct(3), 0), (acct(3), 1), (acct(3), 2), (acct(3), 3)]);
+        let ids: Vec<[u8; 32]> = log.iter().map(txid).collect();
+        assert_eq!(mp.pending_ids().copied().collect::<Vec<_>>(), ids);
+        // the counters equal the sums
+        let bytes: usize = log.iter().map(tx_encoded_len).sum();
+        assert_eq!((mp.bytes, mp.settle_links_pending), (bytes, MAX_SETTLE_LINKS_PER_BLOCK));
+        assert_eq!((mp.bytes, mp.settle_links_pending), sums(&mp));
+        assert_eq!(mp.sender_bytes.get(&acct(3)).copied(), Some(bytes));
+        assert_eq!(mp.settle_links_pending, cost_of_the_pool(&mp, &chain));
+        // a log that starts behind the list: the list's txs are pending when it is judged
+        let short_log = vec![three[1].clone(), three[2].clone(), later];
+        let mut list_first = Mempool::new(16);
+        assert_eq!(
+            list_first.restore_admitted(snapshot_list.iter().cloned().chain(short_log.iter().cloned()), &chain),
+            (4, 0)
+        );
+        assert_eq!(slots(&list_first), slots(&mp));
+        // the other way round: the log's last tx has no predecessor when it is judged and
+        // nothing brings it later
+        let mut log_first = Mempool::new(16);
+        assert_eq!(log_first.restore_admitted(short_log.into_iter().chain(snapshot_list), &chain), (3, 1));
+        assert_eq!(slots(&log_first), vec![(acct(3), 0), (acct(3), 1), (acct(3), 2)]);
+        assert_eq!((log_first.bytes, log_first.settle_links_pending), sums(&log_first));
+    }
+
+    /// A sender whose second pool tx with an unverified proof the quota keeps out: that tx and
+    /// the sender's tx behind it are not restored and both are counted; the sender's txs
+    /// before it and another sender's are restored.
+    #[test]
+    fn at_a_start_the_txs_behind_one_the_proof_quota_keeps_out_are_left_out_and_counted() {
+        let chain = mini_chain(2);
+        let list = vec![
+            sign_at(1, 0, proven_mint_payload(vec![])),
+            transfer(1, 1),
+            sign_at(1, 2, proven_mint_payload(vec![])),
+            transfer(1, 3),
+            transfer(2, 0),
+        ];
+        let mut mp = Mempool::new(16);
+        assert_eq!(mp.restore_admitted(list.clone(), &chain), (3, 2));
+        assert_eq!(slots(&mp), vec![(acct(1), 0), (acct(1), 1), (acct(2), 0)]);
+        assert_eq!(mp.unchecked_proof_senders.len(), 1);
+        assert_eq!((mp.bytes, mp.settle_links_pending), sums(&mp));
+        // the reasons, as the door gives them on that pool: the quota, then the gap it leaves
+        assert_eq!(mp.try_admit(list[2].clone(), &chain), Err(AdmitError::UncheckedProofPending));
+        assert_eq!(mp.try_admit(list[3].clone(), &chain), Err(AdmitError::NonceGap { got: 3, missing: 2 }));
+    }
+
+    /// The counter after a restore is the sum over the restored pool, and the budget holds at
+    /// a start as at the door: of nine settles of one block's budget each, eight are restored
+    /// and the ninth is left out and counted; a settle that costs no link and a transfer are
+    /// restored beside them.
+    /// Caught mutant: restore without the settle gate's room check (nine settles pending and a
+    /// counter above the budget), or index a restored settle with no cost (a counter of 0).
+    #[test]
+    fn the_counter_after_a_restore_is_the_sum_over_the_restored_pool() {
+        let (chain, id) = chain_for_whole_budget_settles(13);
+        let mut list: Vec<SignedTx> = (3..=11u8).map(|sender| settle(sender, 0, id, BUDGET)).collect();
+        list.push(settle(12, 0, id, BUDGET - CAP));
+        list.push(transfer(13, 0));
+        let mut mp = Mempool::new(64);
+        assert_eq!(mp.restore_admitted(list, &chain), (10, 1));
+        assert!(!mp.keys.contains_key(&(acct(11), 0)), "the ninth settle is left out");
+        assert_eq!(mp.settle_links_pending, MAX_PENDING_SETTLE_LINKS);
+        assert_eq!(mp.settle_links_pending, cost_of_the_pool(&mp, &chain));
+        assert_eq!((mp.bytes, mp.settle_links_pending), sums(&mp));
+        // the door goes on from the restored counter
+        assert_eq!(mp.try_admit(settle(11, 0, id, BUDGET), &chain), Err(the_budget_is_full()));
+    }
+
+    /// Where the list of a start holds two txs at one (sender, nonce), the later one takes the
+    /// place when the door admits it with that place free: the list is in the order the door
+    /// admitted, so the later one entered the pool after the earlier one had left it. The
+    /// earlier one is out with its txid, its bytes and its links, and it is counted. The later
+    /// one stands where the earlier one stood, ahead of the sender's next nonce; the tx behind
+    /// it and another sender's tx stay.
+    /// Caught mutant: leave the later tx out (the settle is pending and nothing is counted),
+    /// put it at the end of the queue (the sender's nonce 1 stands before its nonce 0), or
+    /// count nothing for the tx that left.
+    #[test]
+    fn at_a_start_the_later_tx_at_a_taken_nonce_takes_the_place_and_the_earlier_one_is_counted() {
+        let (chain, id) = chain_for_whole_budget_settles(4);
+        // account 3: a settle at nonce 0 and a transfer behind it; later in the list a
+        // transfer at nonce 0 again, and one more tx behind
+        let earlier = settle(3, 0, id, BUDGET);
+        let behind = transfer(3, 1);
+        let other = transfer(4, 0);
+        let later = transfer(3, 0);
+        let last = transfer(3, 2);
+        let list = vec![earlier.clone(), behind.clone(), other.clone(), later.clone(), last.clone()];
+        let mut mp = Mempool::new(16);
+        assert_eq!(mp.restore_admitted(list, &chain), (4, 1));
+        assert_eq!(slots(&mp), vec![(acct(3), 0), (acct(3), 1), (acct(4), 0), (acct(3), 2)]);
+        assert_eq!(
+            mp.pending_ids().copied().collect::<Vec<_>>(),
+            vec![txid(&later), txid(&behind), txid(&other), txid(&last)]
+        );
+        // nothing of the earlier tx is left
+        assert!(!mp.ids.contains(&txid(&earlier)));
+        assert_eq!((mp.ids.len(), mp.keys.len()), (4, 4));
+        assert_eq!(mp.settle_links_pending, 0, "the settle's links came back");
+        assert_eq!((mp.bytes, mp.settle_links_pending), sums(&mp));
+        let of_account_3 = tx_encoded_len(&later) + tx_encoded_len(&behind) + tx_encoded_len(&last);
+        assert_eq!(mp.sender_bytes.get(&acct(3)).copied(), Some(of_account_3));
+        // the proposer is offered the sender's txs in nonce order
+        let offered: Vec<(AccountId, u64)> = mp.selectable(chain.height).map(|t| (t.sender, t.nonce)).collect();
+        assert_eq!(offered, slots(&mp));
+        // the door on that pool: the place is the later tx's
+        assert_eq!(mp.try_admit(earlier, &chain), Err(AdmitError::DuplicateSlot { pending_nonce: 0 }));
+        assert_eq!(mp.try_admit(later, &chain), Err(AdmitError::DuplicateTx));
+    }
+
+    /// A later tx of the list at a taken nonce that the door refuses with the place free
+    /// leaves the earlier one as it stood — its txid, its bytes, its links, its place in the
+    /// queue — and is counted as any tx the door refuses, once however often the list holds
+    /// it.
+    /// Caught mutant: let any later tx take the place (the changed signature is pending), put
+    /// the earlier tx back at the end of the queue or without its links, or count nothing for
+    /// the refused one.
+    #[test]
+    fn at_a_start_a_later_tx_at_a_taken_nonce_that_the_door_refuses_leaves_the_earlier_one_as_it_stood() {
+        let (chain, id) = chain_for_whole_budget_settles(4);
+        let earlier = settle(3, 0, id, BUDGET);
+        let behind = transfer(3, 1);
+        let other = transfer(4, 0);
+        // at account 3's nonce 0 again: a changed signature byte, and a transfer the balance
+        // does not cover
+        let mut changed_signature = transfer(3, 0);
+        changed_signature.sig[0] ^= 1;
+        let uncovered = sign_at(3, 0, transfer_payload(5_000));
+        let list = vec![
+            earlier.clone(),
+            behind.clone(),
+            other.clone(),
+            changed_signature.clone(),
+            uncovered.clone(),
+            changed_signature.clone(),
+        ];
+        let mut mp = Mempool::new(16);
+        assert_eq!(mp.restore_admitted(list, &chain), (3, 2));
+        assert_eq!(
+            mp.pending_ids().copied().collect::<Vec<_>>(),
+            vec![txid(&earlier), txid(&behind), txid(&other)]
+        );
+        assert_eq!(slots(&mp), vec![(acct(3), 0), (acct(3), 1), (acct(4), 0)]);
+        assert_eq!((mp.ids.len(), mp.keys.len()), (3, 3));
+        assert_eq!(mp.keys.get(&(acct(3), 0)), Some(&earlier.next_auth));
+        assert_eq!(mp.settle_links_pending, MAX_SETTLE_LINKS_PER_BLOCK, "the settle holds its links");
+        assert_eq!((mp.bytes, mp.settle_links_pending), sums(&mp));
+        assert_eq!(
+            mp.sender_bytes.get(&acct(3)).copied(),
+            Some(tx_encoded_len(&earlier) + tx_encoded_len(&behind))
+        );
+        // the reasons, as the door gives them with the place free
+        assert_eq!(Mempool::new(16).try_admit(changed_signature, &chain), Err(AdmitError::BadSignature));
+        assert!(matches!(
+            Mempool::new(16).try_admit(uncovered, &chain),
+            Err(AdmitError::InsufficientBalance { .. })
+        ));
+    }
+
+    /// Whichever of the two sources holds which of two txs at one nonce, the tx that stands
+    /// last in the list is the one pending after the start, the other is counted once, and a
+    /// tx that left its place and came back later in the list is not counted. The same holds
+    /// at a nonce behind another pending tx of the sender.
+    /// Caught mutant: keep a tx counted after it came back (the second number is 2), or look
+    /// for the taken place by the sender alone (the tx at the sender's first nonce is taken
+    /// out instead, and nothing is replaced).
+    #[test]
+    fn at_a_start_the_tx_that_stands_last_in_the_list_at_a_nonce_is_the_one_pending() {
+        let chain = mini_chain(2);
+        let (earlier, later) = (sign_at(1, 0, transfer_payload(2)), transfer(1, 0));
+        let behind = transfer(1, 1);
+        let pending = |mp: &Mempool| mp.pending_ids().copied().collect::<Vec<_>>();
+        let want = vec![txid(&later), txid(&behind)];
+        // the snapshot's list holds the earlier one, the log both
+        let mut mp = Mempool::new(16);
+        let list = vec![earlier.clone(), behind.clone(), earlier.clone(), later.clone()];
+        assert_eq!(mp.restore_admitted(list, &chain), (2, 1));
+        assert_eq!(pending(&mp), want);
+        // the snapshot's list holds the later one, the log both, as the door admitted them
+        let mut mp = Mempool::new(16);
+        let list = vec![later.clone(), behind.clone(), earlier.clone(), later.clone(), behind.clone()];
+        assert_eq!(mp.restore_admitted(list, &chain), (2, 1));
+        assert_eq!(pending(&mp), want);
+        // both sources hold both
+        let mut mp = Mempool::new(16);
+        let both = vec![earlier.clone(), later.clone(), behind.clone()];
+        assert_eq!(mp.restore_admitted(both.iter().cloned().chain(both.iter().cloned()), &chain), (2, 1));
+        assert_eq!(pending(&mp), want);
+        assert_eq!((mp.bytes, mp.settle_links_pending), sums(&mp));
+        assert_eq!((mp.ids.len(), mp.keys.len()), (2, 2));
+        // at a nonce behind another: account 2's nonce 1, twice
+        let first = transfer(2, 0);
+        let (earlier_behind, later_behind) = (sign_at(2, 1, transfer_payload(2)), transfer(2, 1));
+        let mut mp = Mempool::new(16);
+        let list = vec![first.clone(), earlier_behind, later_behind.clone()];
+        assert_eq!(mp.restore_admitted(list, &chain), (2, 1));
+        assert_eq!(pending(&mp), vec![txid(&first), txid(&later_behind)]);
+    }
+
+    /// The place is judged free of everything the earlier tx held: its place in the quota of
+    /// pool txs with an unverified proof (one per sender) and its pending nullifier. A later
+    /// pool tx of the same sender at the same nonce, and a later spend of the same note at the
+    /// same nonce, take the place.
+    #[test]
+    fn at_a_start_the_place_is_judged_free_of_what_the_earlier_tx_held() {
+        let chain = mini_chain(2);
+        let a = anchor(&chain);
+        // account 1, nonce 0: two shields that carry a proof
+        let earlier = sign_at(1, 0, proven_mint_payload(vec![]));
+        let later = sign_at(1, 0, proven_mint_payload(vec![0x5c; 8]));
+        // account 2, nonce 0: two spends of one note
+        let spend_earlier = spend(2, 0, 0x11, a);
+        let spend_later = sign_at(2, 0, sealed_spend_payload(a, 0x11, vec![0x5c; 8], vec![]));
+        let list = vec![earlier.clone(), spend_earlier.clone(), later.clone(), spend_later.clone()];
+        let mut mp = Mempool::new(16);
+        assert_eq!(mp.restore_admitted(list, &chain), (2, 2));
+        assert_eq!(mp.pending_ids().copied().collect::<Vec<_>>(), vec![txid(&later), txid(&spend_later)]);
+        assert_eq!((mp.unchecked_proof_bytes, mp.unchecked_proof_senders.len()), (tx_encoded_len(&later), 1));
+        assert_eq!(mp.nullifiers.len(), 1);
+        assert_eq!((mp.bytes, mp.settle_links_pending), sums(&mp));
+        // the reasons the later ones would meet beside the earlier ones at another nonce
+        let mut beside = Mempool::new(16);
+        assert_eq!(beside.restore_admitted(vec![earlier, spend_earlier], &chain), (2, 0));
+        assert_eq!(
+            beside.try_admit(sign_at(1, 1, proven_mint_payload(vec![0x5c; 8])), &chain),
+            Err(AdmitError::UncheckedProofPending)
+        );
+        assert_eq!(
+            beside.try_admit(sign_at(2, 1, sealed_spend_payload(a, 0x11, vec![0x5c; 8], vec![])), &chain),
+            Err(AdmitError::NullifierPending)
+        );
+    }
+
+    /// The start applies the pool's checks. A pool tx that carries no proof is not refused by
+    /// them (that refusal is the RPC door's), so one that the list holds comes back, and the
+    /// quota of pool txs with an unverified proof does not hold it.
+    #[test]
+    fn at_a_start_a_pool_tx_without_a_proof_comes_back_and_no_quota_holds_it() {
+        let chain = mini_chain(2);
+        let a = anchor(&chain);
+        let list = vec![spend(1, 0, 0x11, a), spend(1, 1, 0x12, a)];
+        let mut mp = Mempool::new(16);
+        assert_eq!(mp.restore_admitted(list, &chain), (2, 0));
+        assert_eq!(slots(&mp), vec![(acct(1), 0), (acct(1), 1)]);
+        assert_eq!((mp.unchecked_proof_bytes, mp.unchecked_proof_senders.len()), (0, 0));
+    }
+}
+
+/// What the pool does with the pending transactions this node's proposer left out of a block
+/// it built (`Mempool::note_left_out`, after `Mempool::remove_refused`): what a refusal that
+/// a committed block carried gets, with nothing for the sender; and the txids the pool hands
+/// the proposer for its selection (`Mempool::ids_of`). The proposer's side is tested in
+/// state.rs (`proposer_dry_run_tests`).
+///
+/// Run: `cargo test --release --offline --locked -p hk-node left_out_of_a_block -- --nocapture`
+#[cfg(test)]
+mod left_out_of_a_block_tests {
+    use super::test_fixtures::*;
+    use super::*;
+    use crate::state::commit_prune_sets;
+
+    fn slots(mp: &Mempool) -> Vec<(AccountId, u64)> {
+        mp.iter().map(|t| (t.sender, t.nonce)).collect()
+    }
+
+    /// A settle of a channel the chain does not know: the door admits it and apply refuses
+    /// it after the envelope checks.
+    fn unknown_settle(sender: u8, nonce: u64) -> SignedTx {
+        sign_at(sender, nonce, Tx::ChannelSettle { id: H256([0xEE; 32]), word: H256([0xBB; 32]), step: 1 })
+    }
+
+    /// `tx` as the proposer lists a transaction it left out.
+    fn left_out(tx: &SignedTx) -> RefusedTx {
+        RefusedTx { sender: tx.sender, nonce: tx.nonce, id: txid(tx), pool_proof: carries_pool_proof(tx) }
+    }
+
+    /// A pool with `pending` admitted through the door against `chain`.
+    fn pool_of(pending: &[SignedTx], chain: &hk_state::State) -> Mempool {
+        let mut mp = Mempool::new(32);
+        for tx in pending {
+            mp.try_admit(tx.clone(), chain).expect("the door admits it");
+        }
+        mp
+    }
+
+    /// Two pools hold the same transactions: a settle apply refuses, two transfers of its
+    /// sender behind it, and another sender's transfer. For one, a committed block carries
+    /// the settle; for the other, a build leaves it out of the block at the same height.
+    /// Afterwards both hold the same transactions, both remember the settle until the same
+    /// height, and both answer it the same way at the door.
+    /// Caught mutant: remember nothing in `note_left_out`; leave the sender's run pending;
+    /// count the 16 blocks from another height than the block's.
+    #[test]
+    fn what_a_build_leaves_out_gets_what_a_refusal_in_a_committed_block_gets() {
+        let chain = mini_chain(3);
+        let head = unknown_settle(1, 0);
+        let pending = vec![head.clone(), transfer(1, 1), transfer(1, 2), transfer(2, 0)];
+        let block = vec![head.clone()];
+
+        // a committed block carries the settle
+        let mut committed = pool_of(&pending, &chain);
+        let mut after_the_commit = mini_chain(3);
+        let receipts = after_the_commit.apply_block(1, 0, &block).expect("the block applies");
+        assert!(receipts[0].result.is_err(), "{:?}", receipts[0].result);
+        let p = commit_prune_sets(&block, &receipts);
+        assert_eq!(p.prune_mempool(&mut committed), (0, 1));
+        assert_eq!(p.note_pool(&mut committed, &after_the_commit, 1), 2);
+
+        // a build leaves the settle out of the block at height 1
+        let mut built = pool_of(&pending, &chain);
+        let mut copy = chain.scratch();
+        let receipts = copy.apply_block(1, 0, &block).expect("the copy takes the block");
+        assert!(receipts[0].result.is_err(), "{:?}", receipts[0].result);
+        assert_eq!(built.remove_refused(&[((head.sender, head.nonce), txid(&head))]), 1);
+        assert_eq!(built.note_left_out(1, &copy, &[left_out(&head)]), 2);
+
+        assert_eq!(slots(&built), vec![(acct(2), 0)]);
+        assert_eq!(slots(&built), slots(&committed));
+        assert_eq!(built.refused_until(&txid(&head), 0), Some(1 + REFUSED_TXID_BLOCKS));
+        assert_eq!(built.refused_until(&txid(&head), 0), committed.refused_until(&txid(&head), 0));
+        let again: Result<[u8; 32], AdmitError> = Err(AdmitError::RefusedRecently { until: 17 });
+        assert_eq!(built.try_admit(head.clone(), &chain), again);
+        assert_eq!(committed.try_admit(head.clone(), &after_the_commit), again);
+        // the indexes and the counters follow what left
+        assert_eq!((built.keys.len(), built.ids.len(), built.sender_bytes.len()), (1, 1, 1));
+        assert_eq!(built.settle_links_pending, 0);
+        // the sender does not wait: another transaction of it is admitted at once
+        built.try_admit(transfer(1, 0), &chain).expect("the sender does not wait");
+    }
+
+    /// The sender's later transactions leave when the left-out transaction stands at the
+    /// sender's next nonce on the copy the dry run left, and the pool holds no other
+    /// transaction at that place. A transaction left out behind a KEPT one of its sender
+    /// stands next on that copy (the kept one took its nonce there), so the run behind it
+    /// leaves at this build; judged on the chain the build started from, it would stay. A run
+    /// behind another pending transaction at that place stays.
+    /// Caught mutant: drop every later transaction of the sender whatever the copy says.
+    #[test]
+    fn the_run_behind_a_left_out_transaction_is_judged_on_the_copy_the_dry_run_left() {
+        let chain = mini_chain(2);
+        let kept = transfer(1, 0);
+        let refused = unknown_settle(1, 1);
+        let pending = vec![kept.clone(), refused.clone(), transfer(1, 2), transfer(1, 3), transfer(2, 0)];
+        // the copy as the block being built leaves it: the kept transfer took nonce 0
+        let mut copy = chain.scratch();
+        let receipts = copy.apply_block(1, 0, &[kept.clone(), refused.clone()]).expect("the copy takes the block");
+        assert!(receipts[0].result.is_ok() && receipts[1].result.is_err(), "{receipts:?}");
+        assert_eq!((chain.accounts[&acct(1)].nonce, copy.accounts[&acct(1)].nonce), (0, 1));
+        let identical = [((acct(1), 1), txid(&refused))];
+
+        let mut on_the_copy = pool_of(&pending, &chain);
+        assert_eq!(on_the_copy.remove_refused(&identical), 1);
+        assert_eq!(on_the_copy.note_left_out(1, &copy, &[left_out(&refused)]), 2);
+        assert_eq!(slots(&on_the_copy), vec![(acct(1), 0), (acct(2), 0)], "the kept transaction stays pending");
+
+        // on the chain the build started from, the refused transaction is not the next one
+        let mut on_the_parent = pool_of(&pending, &chain);
+        assert_eq!(on_the_parent.remove_refused(&identical), 1);
+        assert_eq!(on_the_parent.note_left_out(1, &chain, &[left_out(&refused)]), 0);
+        assert_eq!(slots(&on_the_parent), vec![(acct(1), 0), (acct(1), 2), (acct(1), 3), (acct(2), 0)]);
+
+        // a pool that holds ANOTHER transaction at the refused place: its run follows that one
+        let other_at_the_place = vec![kept.clone(), transfer(1, 1), transfer(1, 2)];
+        let mut second = pool_of(&other_at_the_place, &chain);
+        assert_eq!(second.remove_refused(&identical), 0, "only the identical transaction leaves");
+        assert_eq!(second.note_left_out(1, &copy, &[left_out(&refused)]), 0);
+        assert_eq!(slots(&second), vec![(acct(1), 0), (acct(1), 1), (acct(1), 2)]);
+        assert_eq!(second.refused_until(&txid(&refused), 0), Some(17), "the txid is remembered all the same");
+    }
+
+    /// Nothing follows for the sender of a transaction a build left out: no proof wait starts
+    /// and its txid does not enter the memory of judged proofs, also on a node without a
+    /// verifier and for a transaction that carries a pool proof.
+    /// Caught mutant: call `note_block` for what a build left out.
+    #[test]
+    fn nothing_follows_for_the_sender_of_a_transaction_a_build_left_out() {
+        let chain = mini_chain(2);
+        let shield = left_out(&sign_at(1, 0, proven_mint_payload(vec![])));
+        assert!(shield.pool_proof);
+        let mut mp = Mempool::new(16);
+        assert!(mp.proof_verifier().is_none(), "a node without a verifier");
+        assert_eq!(mp.note_left_out(1, &chain, &[shield]), 0);
+        assert_eq!(mp.refused_until(&shield.id, 1), Some(1 + REFUSED_TXID_BLOCKS));
+        assert_eq!(mp.proof_wait_until(&acct(1), 1), None, "no proof wait starts");
+        assert!(!mp.failed_proofs.holds(&shield.id), "and the txid is not among the judged proofs");
+    }
+
+    /// The pool hands the proposer the txids it stored at the door, in the order asked, with
+    /// no hash for a pending transaction; a transaction it does not hold gets its txid
+    /// computed.
+    /// Caught mutant: answer in pool order; compute every txid again.
+    #[test]
+    fn the_pool_hands_out_the_stored_txids_in_the_order_asked() {
+        let chain = mini_chain(3);
+        let txs = vec![transfer(1, 0), transfer(1, 1), transfer(2, 0)];
+        let mut mp = pool_of(&txs, &chain);
+        let not_pending = transfer(3, 0);
+        let asked = vec![txs[2].clone(), txs[0].clone(), not_pending.clone(), txs[1].clone()];
+        assert_eq!(mp.ids_of(&asked), asked.iter().map(txid).collect::<Vec<_>>());
+        assert_eq!(mp.ids_of(&[]), Vec::<[u8; 32]>::new());
+        // the stored txid is what is handed out: a made-up one in its place comes back
+        mp.q[0].id = [0xAB; 32];
+        assert_eq!(mp.ids_of(&[txs[0].clone(), not_pending.clone()]), vec![[0xAB; 32], txid(&not_pending)]);
     }
 }

@@ -19,7 +19,8 @@ use hk_state::tx::Tx;
 use hk_wallet::{build_mint, build_output, build_spend, scan, seal_note, WalletKeys};
 
 use crate::demo::{
-    account_nonce, balance, chain_height, dollars, receipt, rpc, submit, usd, wait, Wallet,
+    account_nonce, balance, chain_height, dollars, expect_refusal, not_proposed_text, rpc, submit,
+    tx_answer, usd, wait, TxAnswer, Wallet,
 };
 
 const M: Amount = 1_000_000; // $1 in micro-units
@@ -95,10 +96,17 @@ pub fn run(base: &str, prover: &str) -> eyre::Result<()> {
         stealth_ct: mint_stealth,
     }));
     if !wait("mint committed (org −$5)", || balance(base, &org.id) == org0 - 5 * M) {
-        if let Some(r) = receipt(base, &mint_txid) {
-            eyre::bail!("mint not applied; receipt: {r}");
+        match tx_answer(base, &mint_txid) {
+            TxAnswer::OnChain(r) => {
+                eyre::bail!("mint not applied; receipt: {r}");
+            }
+            TxAnswer::NotProposed { reason, height } => {
+                eyre::bail!("mint not applied; {}", not_proposed_text(&reason, height));
+            }
+            TxAnswer::Nothing => {
+                eyre::bail!("mint not applied (no receipt yet)");
+            }
         }
-        eyre::bail!("mint not applied (no receipt yet)");
     }
     println!("    ✓ $5 shielded. Pool: {}\n", pool_line(base));
 
@@ -203,11 +211,11 @@ pub fn run(base: &str, prover: &str) -> eyre::Result<()> {
 
     // ---- [5] double spend + [6] forgery ---------------------------------------------
     println!("[5] replaying Bob's nullifier — consensus must refuse...");
+    // A refusal comes as a `rejected` receipt of a block or as the node's "not proposed" (the
+    // node that builds the block leaves out what the chain would refuse): this step and the
+    // next pass on either and print which one they got.
     let ds_txid = submit(base, &merchant.sign(bob_payload));
-    wait("double-spend receipt", || {
-        receipt(base, &ds_txid).map(|r| println!("    ⛔ {r}")).is_some()
-    });
-    merchant.rollback();
+    expect_refusal(base, "double-spend refusal", "    ", &ds_txid, &mut merchant)?;
 
     println!("[6] submitting a FORGED proof (one byte flipped)...");
     let mut forged = bob_proof;
@@ -226,10 +234,7 @@ pub fn run(base: &str, prover: &str) -> eyre::Result<()> {
         stealth_ct: Vec::new(),
         stealth_ct2: Vec::new(),
     }));
-    wait("forged-proof receipt", || {
-        receipt(base, &fg_txid).map(|r| println!("    ⛔ {r}")).is_some()
-    });
-    org.rollback();
+    expect_refusal(base, "forged-proof refusal", "    ", &fg_txid, &mut org)?;
 
     // ---- final ----------------------------------------------------------------------
     println!("\n=== final ===");

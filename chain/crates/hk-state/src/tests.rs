@@ -797,7 +797,7 @@ fn u4_flat_protocol_fee_burn_refund_and_activation() {
 
     // 7) Snapshot v2 roundtrip preserves the burn counter AND the commitment.
     let snap = st.to_snapshot();
-    let mut back = State::from_snapshot(snap);
+    let back = State::from_snapshot(snap);
     assert_eq!(back.fees_burned, st.fees_burned);
     assert_eq!(back.state_commitment(), st.state_commitment());
     // Fee CONFIG is deliberately not snapshotted — the node re-injects it.
@@ -1082,7 +1082,7 @@ fn x1_gates_reach_mandates_channels_and_the_pool() {
     let mut issuer = Keychain::new(b"x1g-issuer");
     let mut org = Keychain::new(b"x1g-org");
     let mut agent = Keychain::new(b"x1g-agent");
-    let mut merchant = Keychain::new(b"x1g-merchant");
+    let merchant = Keychain::new(b"x1g-merchant");
     let genesis = Genesis {
         time: 1_000,
         accounts: vec![issuer.genesis(), org.genesis(), agent.genesis(), merchant.genesis()],
@@ -2074,4 +2074,386 @@ fn r18_from_the_height_the_caps_refuse_before_hashing_and_a_long_channel_settles
     merchant.rollback();
     assert_eq!(st.settle_delta(&ch_id, s2), None);
     assert_eq!(st.settle_links(&ch_id, s2 + 1), None);
+}
+
+// ---------------------------------------------------------------------------------
+// The scratch copy (`State::scratch`): a second state that applies a block exactly as
+// the original would, through the original's own verifier, and whose changes never reach
+// the original. A node tries the transactions of a block it is about to propose on one.
+// ---------------------------------------------------------------------------------
+
+/// A verifier that answers as `JsonEchoVerifier` does and counts how often it is asked.
+#[derive(Default)]
+struct CountingEcho {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl CountingEcho {
+    fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl ProofVerifier for CountingEcho {
+    fn verify_spend(&self, proof: &[u8], expected: &circuit::SpendPublic) -> bool {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        JsonEchoVerifier.verify_spend(proof, expected)
+    }
+    fn verify_mint(&self, proof: &[u8], expected: &circuit::MintPublic) -> bool {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        JsonEchoVerifier.verify_mint(proof, expected)
+    }
+}
+
+/// The name of a transaction's kind. The match names every kind: a kind added to `Tx`
+/// does not compile here until it is named, and `scratch_scene` then owes a transaction of
+/// it.
+fn scratch_kind(tx: &Tx) -> &'static str {
+    match tx {
+        Tx::Transfer { .. } => "transfer",
+        Tx::MandateCreate { .. } => "mandate_create",
+        Tx::MandateSpend { .. } => "mandate_spend",
+        Tx::MandateRevoke { .. } => "mandate_revoke",
+        Tx::ChannelOpen { .. } => "channel_open",
+        Tx::ChannelSettle { .. } => "channel_settle",
+        Tx::ChannelRefund { .. } => "channel_refund",
+        Tx::MintToPool { .. } => "shield",
+        Tx::ShieldedSpend { .. } => "shielded_spend",
+        Tx::AccountCreate { .. } => "account_create",
+        Tx::AssetRegister { .. } => "asset_register",
+        Tx::AssetMint { .. } => "asset_mint",
+        Tx::AssetBurn { .. } => "asset_burn",
+        Tx::AssetFreeze { .. } => "asset_freeze",
+        Tx::AssetPause { .. } => "asset_pause",
+    }
+}
+
+/// How many kinds of transaction there are (`scratch_kind` names each).
+const SCRATCH_KINDS: usize = 15;
+
+/// The height and the block time of the block `scratch_scene`'s candidates are made for.
+const SCRATCH_HEIGHT: u64 = 3;
+const SCRATCH_TIME: u64 = 1_030;
+
+/// What `scratch_scene` hands a test.
+struct ScratchScene {
+    /// A chain after two blocks: a mandate tree, a registered asset, two open channels (one
+    /// of them past its expiry at `SCRATCH_TIME`) and a shielded note; the fee policy from
+    /// its genesis and the three activation heights set to values that are not the defaults.
+    state: State,
+    /// The verifier that chain was given.
+    verifier: Arc<CountingEcho>,
+    /// Candidates for the block at `SCRATCH_HEIGHT`, in order, each well signed: one
+    /// transaction of every kind that applies, and between them nine that apply refuses (an
+    /// account that exists, a revoked mandate, an unknown channel, a proof that does not
+    /// verify, a spent nullifier, a frozen account, a nonce that is not next, a fee the
+    /// balance does not cover, an unknown account).
+    candidates: Vec<SignedTx>,
+}
+
+/// The same scene at every call: every key, word and note is derived from fixed seeds.
+fn scratch_scene() -> ScratchScene {
+    use crate::assets::derive_asset_id;
+    const M: Amount = 1_000_000;
+    let usd = h(9); // == FEE_ASSET
+    let mut org = Keychain::new(b"scratch-org");
+    let mut agent = Keychain::new(b"scratch-agent");
+    let mut merchant = Keychain::new(b"scratch-merchant");
+    let mut issuer = Keychain::new(b"scratch-issuer");
+    let mut faucet = Keychain::new(b"scratch-faucet");
+    let mut shielder = Keychain::new(b"scratch-shielder");
+    let mut poor = Keychain::new(b"scratch-poor");
+    let mut stranger = Keychain::new(b"scratch-stranger"); // not in the genesis
+    let genesis = Genesis {
+        time: 1_000,
+        accounts: vec![
+            org.genesis(),
+            agent.genesis(),
+            merchant.genesis(),
+            issuer.genesis(),
+            faucet.genesis(),
+            shielder.genesis(),
+            poor.genesis(),
+        ],
+        alloc: vec![
+            (org.id, usd, 50 * M),
+            (agent.id, usd, M),
+            (merchant.id, usd, M),
+            (issuer.id, usd, M),
+            (faucet.id, usd, 10 * M),
+            (shielder.id, usd, 10 * M),
+            (poor.id, usd, 50), // less than one fee
+        ],
+        fee: Some(GenesisFee { micro: 100, from_height: 1, asset: None }),
+        assets: vec![],
+    };
+    let verifier = Arc::new(CountingEcho::default());
+    let mut st = State::from_genesis(&genesis).unwrap();
+    st.verifier = verifier.clone();
+    st.multi_pool_from = 2;
+    st.mandate_asset_from = 1;
+    st.payword_cap_from = 1;
+
+    let (m0, ma, mc, md) = (h(0xE0), h(0xE1), h(0xE2), h(0xE3));
+    let mandate = |id, parent, holder, cap: Amount, tier| Tx::MandateCreate {
+        id,
+        parent,
+        holder,
+        asset: usd,
+        rate_per_sec: 0,
+        buffer_max: cap,
+        per_tx_max: cap,
+        initial_buffer: cap,
+        expiry: 1_000_000,
+        tier,
+    };
+    let usdc = derive_asset_id(&issuer.id, "USDC.t");
+
+    // The shielded note of block 1, and its spend (the pool storyline's construction).
+    let master: &[u8] = b"scratch-shield-master";
+    let nk = circuit::derive_nk(master);
+    let owner = circuit::address_tag(&circuit::spend_root(master, 2), &nk);
+    let note = circuit::Note { value: (5 * M) as u64, owner, rho: [0x51; 32], rcm: [0x52; 32] };
+    let cm = circuit::commit_note(&note);
+    let shield = |value: Amount, commitment: [u8; 32]| Tx::MintToPool {
+        asset: usd,
+        value,
+        commitment: H256(commitment),
+        proof: serde_json::to_vec(&circuit::MintPublic { commitment, value: value as u64 }).unwrap(),
+        stealth_ct: Vec::new(),
+    };
+
+    // ---- Block 1: the mandate tree, the asset and its first units, the first note.
+    let b1 = vec![
+        org.sign(mandate(m0, None, org.id, 40 * M, 2)),
+        org.sign(mandate(ma, Some(m0), agent.id, 20 * M, 0)),
+        org.sign(mandate(mc, Some(m0), merchant.id, 5 * M, 0)),
+        issuer.sign(Tx::AssetRegister { asset: usdc, symbol: "USDC.t".into(), decimals: 6, policy: x1_policy("mfps") }),
+        issuer.sign(Tx::AssetMint { asset: usdc, to: agent.id, amount: 5 * M }),
+        shielder.sign(shield(5 * M, cm)),
+    ];
+    let r1 = st.apply_block(1, 1_010, &b1).unwrap();
+    assert!(r1.iter().all(|r| r.result.is_ok()), "{r1:?}");
+
+    // ---- Block 2: two channels under the agent's mandate; the first expires at 1,025.
+    let words_old = PaywordChain::mint(b"scratch-seed", b"scratch-old", 100);
+    let words_live = PaywordChain::mint(b"scratch-seed", b"scratch-live", 100);
+    let words_new = PaywordChain::mint(b"scratch-seed", b"scratch-new", 10);
+    let (tip_old, tip_live, tip_new) = (H256(words_old.tip()), H256(words_live.tip()), H256(words_new.tip()));
+    let ch_old = State::derive_channel_id(&agent.id, &merchant.id, &tip_old, agent.next_nonce);
+    let open_old = agent.sign(Tx::ChannelOpen {
+        id: ch_old, mandate: ma, payee: merchant.id, asset: usd, tip: tip_old,
+        unit_price: 1_000, max_steps: 100, expiry: 1_025,
+    });
+    let ch_live = State::derive_channel_id(&agent.id, &merchant.id, &tip_live, agent.next_nonce);
+    let open_live = agent.sign(Tx::ChannelOpen {
+        id: ch_live, mandate: ma, payee: merchant.id, asset: usd, tip: tip_live,
+        unit_price: 1_000, max_steps: 100, expiry: 900_000,
+    });
+    let r2 = st.apply_block(2, 1_020, &[open_old, open_live]).unwrap();
+    assert!(r2.iter().all(|r| r.result.is_ok()), "{r2:?}");
+    let anchor = *st.pool.latest_anchor().unwrap();
+
+    // The spend of the first note: 4 stay shielded, 1 is paid to the merchant.
+    let (siblings, root) = full_tree_path(&[cm], 0);
+    assert_eq!(root, anchor);
+    let fee = M;
+    let binding = circuit::tx_binding_for(&merchant.id.0, fee as u64);
+    let (sig, ots_path) = circuit::spend_auth(master, 2, 0, &binding);
+    let witness = circuit::SpendWitness {
+        in_note: note,
+        path: circuit::MerklePath { siblings, index: 0 },
+        sig,
+        ots_path,
+        nk,
+        out_note: circuit::Note { value: (4 * M) as u64, owner, rho: [0x61; 32], rcm: [0x62; 32] },
+        out2_note: circuit::Note { value: 0, owner: [0x0F; 32], rho: [0x71; 32], rcm: [0x72; 32] },
+        fee: fee as u64,
+        tx_binding: binding,
+    };
+    let spend_public = circuit::run(&witness).expect("the witness satisfies the statement");
+    let spend = Tx::ShieldedSpend {
+        anchor: H256(anchor),
+        nullifier: H256(spend_public.nullifier),
+        out_commitment: H256(spend_public.out_commitment),
+        out2_commitment: H256(spend_public.out2_commitment),
+        fee,
+        credit: Some(merchant.id),
+        mandate: None,
+        proof: serde_json::to_vec(&spend_public).unwrap(),
+        stealth_ct: Vec::new(),
+        stealth_ct2: Vec::new(),
+    };
+    let second_note = circuit::Note { value: M as u64, owner, rho: [0x53; 32], rcm: [0x54; 32] };
+
+    // A new account for the faucet to create: its id derives from its first key.
+    let newcomer_auth = Keychain::new(b"scratch-newcomer").commit_at(0);
+    let newcomer = H256(shake256_32(DOM_ACCOUNT_ID, &[&newcomer_auth.0]));
+    let create = Tx::AccountCreate { id: newcomer, auth_commit: newcomer_auth, asset: usd, amount: 2 * M };
+
+    // ---- The candidates for block 3. A keychain is rolled back after a transaction that
+    // apply refuses, so that its next transaction is signed for the nonce the chain holds.
+    let mut candidates = Vec::new();
+    candidates.push(org.sign(Tx::Transfer { to: merchant.id, asset: usd, amount: M }));
+    candidates.push(faucet.sign(create.clone()));
+    candidates.push(faucet.sign(create)); // refused: the account exists
+    faucet.rollback();
+    candidates.push(org.sign(mandate(md, Some(m0), merchant.id, M, 0)));
+    candidates.push(agent.sign(Tx::MandateSpend { leaf: ma, to: merchant.id, amount: M }));
+    candidates.push(org.sign(Tx::MandateRevoke { target: mc }));
+    candidates.push(merchant.sign(Tx::MandateSpend { leaf: mc, to: merchant.id, amount: M })); // refused: revoked
+    merchant.rollback();
+    let ch_new = State::derive_channel_id(&agent.id, &merchant.id, &tip_new, agent.next_nonce);
+    candidates.push(agent.sign(Tx::ChannelOpen {
+        id: ch_new, mandate: ma, payee: merchant.id, asset: usd, tip: tip_new,
+        unit_price: 1_000, max_steps: 10, expiry: 900_000,
+    }));
+    candidates.push(merchant.sign(Tx::ChannelSettle { id: ch_live, word: H256(words_live.pay(40).unwrap()), step: 40 }));
+    candidates.push(merchant.sign(Tx::ChannelSettle { id: h(0xEE), word: h(1), step: 1 })); // refused: unknown channel
+    merchant.rollback();
+    candidates.push(agent.sign(Tx::ChannelRefund { id: ch_old }));
+    candidates.push(shielder.sign(shield(M, circuit::commit_note(&second_note))));
+    candidates.push(shielder.sign(Tx::MintToPool {
+        asset: usd,
+        value: M,
+        commitment: h(0x77),
+        proof: b"not a proof".to_vec(),
+        stealth_ct: Vec::new(),
+    })); // refused: the proof does not verify
+    shielder.rollback();
+    candidates.push(merchant.sign(spend.clone()));
+    candidates.push(merchant.sign(spend)); // refused: the nullifier is spent
+    merchant.rollback();
+    candidates.push(issuer.sign(Tx::AssetRegister {
+        asset: derive_asset_id(&issuer.id, "FIXED"),
+        symbol: "FIXED".into(),
+        decimals: 0,
+        policy: x1_policy("-"),
+    }));
+    candidates.push(issuer.sign(Tx::AssetMint { asset: usdc, to: merchant.id, amount: M }));
+    candidates.push(agent.sign(Tx::AssetBurn { asset: usdc, amount: M, destination: b"x".to_vec() }));
+    candidates.push(issuer.sign(Tx::AssetFreeze { asset: usdc, account: agent.id, frozen: true }));
+    candidates.push(agent.sign(Tx::Transfer { to: merchant.id, asset: usdc, amount: M })); // refused: frozen
+    // not rolled back: the next transaction of the agent names a nonce that is not next
+    candidates.push(agent.sign(Tx::Transfer { to: merchant.id, asset: usd, amount: 1 })); // refused: bad nonce
+    candidates.push(issuer.sign(Tx::AssetPause { asset: usdc, paused: true }));
+    candidates.push(poor.sign(Tx::Transfer { to: org.id, asset: usd, amount: 1 })); // refused: the fee
+    candidates.push(stranger.sign(Tx::Transfer { to: org.id, asset: usd, amount: 1 })); // refused: unknown account
+
+    ScratchScene { state: st, verifier, candidates }
+}
+
+/// A scratch copy is the state: the same commitment, height, time, fee policy, activation
+/// heights, burned fees and block coverage, and the very verifier the state asks. A block
+/// applied to the copy changes the copy and leaves the state as it was; the state then
+/// applies the same block to the same receipts and the same commitment. An image made
+/// through the snapshot path carries neither the configuration nor the verifier.
+/// Caught mutant: apply to the state in the place of the copy; leave the verifier or one
+/// configuration value out of the copy.
+#[test]
+fn a_scratch_copy_is_the_state_and_shares_its_verifier() {
+    let scene = scratch_scene();
+    let (mut st, verifier, candidates) = (scene.state, scene.verifier, scene.candidates);
+    // block coverage, as a node installs it before it applies a block
+    st.set_block_coverage([[0x5Au8; 32]].into_iter().collect());
+    let before = st.state_commitment();
+
+    let mut copy = st.scratch();
+    assert_eq!(copy.state_commitment(), before);
+    assert_eq!((copy.height, copy.time), (st.height, st.time));
+    assert_eq!((copy.height, copy.time), (SCRATCH_HEIGHT - 1, 1_020));
+    // the configuration: the values of the state, none of them a default
+    assert_eq!((copy.fee_micro, copy.fee_from, copy.fee_asset), (100, 1, crate::FEE_ASSET));
+    assert_eq!((copy.multi_pool_from, copy.mandate_asset_from, copy.payword_cap_from), (2, 1, 1));
+    assert_eq!(
+        (copy.fee_micro, copy.fee_from, copy.fee_asset, copy.multi_pool_from, copy.mandate_asset_from, copy.payword_cap_from),
+        (st.fee_micro, st.fee_from, st.fee_asset, st.multi_pool_from, st.mandate_asset_from, st.payword_cap_from)
+    );
+    assert_eq!(copy.fees_burned, st.fees_burned);
+    assert!(st.fees_burned > 0, "the two blocks of the scene burned fees");
+    assert_eq!(copy.agg_cover, st.agg_cover);
+    assert_eq!(copy.agg_cover.len(), 1);
+    // the verifier is the state's own: one object, and its answers are counted in one place
+    assert!(std::ptr::eq(Arc::as_ptr(&copy.verifier) as *const (), Arc::as_ptr(&st.verifier) as *const ()));
+    let asked = verifier.calls();
+
+    let on_the_copy = copy.apply_block(SCRATCH_HEIGHT, SCRATCH_TIME, &candidates).unwrap();
+    assert!(on_the_copy.iter().any(|r| r.result.is_ok()) && on_the_copy.iter().any(|r| r.result.is_err()));
+    assert!(verifier.calls() > asked, "the copy asked the state's verifier");
+    assert_ne!(copy.state_commitment(), before, "the block changed the copy");
+    assert!(copy.agg_cover.is_empty(), "and its coverage ended with its block");
+    // the state is as it was
+    assert_eq!(st.state_commitment(), before);
+    assert_eq!((st.height, st.time, st.agg_cover.len()), (SCRATCH_HEIGHT - 1, 1_020, 1));
+
+    // and it applies the same block to the same receipts and the same commitment
+    let on_the_state = st.apply_block(SCRATCH_HEIGHT, SCRATCH_TIME, &candidates).unwrap();
+    assert_eq!(format!("{on_the_state:?}"), format!("{on_the_copy:?}"));
+    assert_eq!(st.state_commitment(), copy.state_commitment());
+
+    // an image made through the snapshot path has neither the configuration nor the verifier
+    let image = State::from_snapshot(st.to_snapshot());
+    assert_eq!(image.state_commitment(), st.state_commitment());
+    assert_eq!((image.fee_micro, image.fee_from, image.mandate_asset_from), (0, u64::MAX, u64::MAX));
+    assert!(!std::ptr::eq(Arc::as_ptr(&image.verifier) as *const (), Arc::as_ptr(&st.verifier) as *const ()));
+}
+
+/// Over every kind of transaction: the receipts of a run on a scratch copy are apply's
+/// receipts, and the copy after the run is the chain after it committed the kept list. The
+/// candidates hold one applying transaction of each kind and nine that apply refuses. The run
+/// on the copy takes the signatures as verified, as a proposer's dry run does; a chain of its
+/// own applies the same list and verifies them. Then the chain commits only the transactions
+/// the copy applied: every one applies, with the events the copy gave, and the chain stands
+/// on the copy's commitment, because a refusal leaves the state as it was.
+/// Caught mutant: let a refused transaction change the copy (a fee that is not given back, a
+/// nonce that moves); make the copy without a configuration value.
+#[test]
+fn over_every_kind_the_scratch_runs_receipts_are_applys_and_its_end_is_the_chain_after_the_kept_list() {
+    let scene = scratch_scene();
+    let (mut chain, candidates) = (scene.state, scene.candidates);
+    let mut twin = scratch_scene().state;
+    assert_eq!(chain.state_commitment(), twin.state_commitment(), "the scene is the same at every call");
+
+    // the run on the copy, and apply itself on a chain of its own
+    let mut copy = chain.scratch();
+    let verified = vec![true; candidates.len()];
+    let dry = copy.apply_block_verified(SCRATCH_HEIGHT, SCRATCH_TIME, &candidates, Some(&verified)).unwrap();
+    let applied = twin.apply_block(SCRATCH_HEIGHT, SCRATCH_TIME, &candidates).unwrap();
+    assert_eq!(format!("{dry:?}"), format!("{applied:?}"), "the receipts of the run on the copy are apply's");
+    assert_eq!(copy.state_commitment(), twin.state_commitment());
+
+    // every kind applied once, and the nine refusals are there
+    let kept_kinds: std::collections::BTreeSet<&str> = candidates
+        .iter()
+        .zip(&dry)
+        .filter(|(_, r)| r.result.is_ok())
+        .map(|(tx, _)| scratch_kind(&tx.payload))
+        .collect();
+    assert_eq!(kept_kinds.len(), SCRATCH_KINDS, "a transaction of every kind applied: {kept_kinds:?}");
+    let refusals: Vec<&String> = dry.iter().filter_map(|r| r.result.as_ref().err()).collect();
+    assert_eq!(refusals.len(), 9, "{refusals:?}");
+    for words in [
+        "account already exists",
+        "revoked",
+        "unknown channel",
+        "pool proof rejected",
+        "double spend",
+        "frozen by issuer",
+        "bad nonce",
+        "protocol fee",
+        "unknown account",
+    ] {
+        assert!(refusals.iter().any(|r| r.contains(words)), "{words}: {refusals:?}");
+    }
+
+    // the chain commits the kept list alone
+    let kept: Vec<SignedTx> =
+        candidates.iter().zip(&dry).filter(|(_, r)| r.result.is_ok()).map(|(tx, _)| tx.clone()).collect();
+    let committed = chain.apply_block(SCRATCH_HEIGHT, SCRATCH_TIME, &kept).unwrap();
+    assert!(committed.iter().all(|r| r.result.is_ok()), "{committed:?}");
+    let events_on_the_copy: Vec<String> =
+        dry.iter().filter(|r| r.result.is_ok()).map(|r| format!("{:?}", r.result)).collect();
+    let events_on_the_chain: Vec<String> = committed.iter().map(|r| format!("{:?}", r.result)).collect();
+    assert_eq!(events_on_the_copy, events_on_the_chain);
+    assert_eq!(chain.state_commitment(), copy.state_commitment(), "the chain after the kept list is the copy");
 }

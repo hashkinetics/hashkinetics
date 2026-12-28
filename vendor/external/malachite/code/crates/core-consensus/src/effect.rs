@@ -128,7 +128,11 @@ where
 
     /// HK (v0.19.12): notifies the application that consensus holds a proposal for the
     /// current height whose signature VERIFIED under the scheduled proposer's key, and that it
-    /// has no value for that proposal yet.
+    /// has no value for that proposal yet; a node is also handed its OWN signed proposal, once
+    /// per round and value id at a height (`State::own_values_handed`), when that proposal
+    /// reaches consensus as an input (read back from the WAL at a start, or returned by a
+    /// peer) and forms a full proposal with the value consensus holds for it, and never a
+    /// proposal it signed in this run (the rule is in `handle/proposal.rs`, `on_proposal`).
     ///
     /// Emitted in `proposal-and-parts` mode only, and meant for a context whose `Proposal`
     /// message carries the whole value (HashKinetics: the batch bytes, which the proposal's

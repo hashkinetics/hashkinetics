@@ -1506,6 +1506,44 @@ impl State {
         }
     }
 
+    /// A scratch copy of this state: a second `State` that applies a block exactly as this
+    /// one would, and whose changes never reach this one. A node tries the transactions it
+    /// is about to propose on such a copy.
+    ///
+    /// Every field is named here, with no `..`: a field added to `State` later does not
+    /// compile until it is named below, so the copy can never silently lack one. The
+    /// persistent fields are cloned; the configuration values (`fee_micro`, `fee_from`,
+    /// `fee_asset`, `multi_pool_from`, `mandate_asset_from`, `payword_cap_from`) are copied,
+    /// where a copy through `to_snapshot` / `from_snapshot` would reset them; the block's
+    /// aggregation coverage is cloned as it stands; the verifier is SHARED (the same `Arc`),
+    /// so the copy asks the very verifier this state asks.
+    ///
+    /// The copy has the same `state_commitment()` as this state. Nothing here is a rule of
+    /// block validity, and `apply_block` is not touched.
+    pub fn scratch(&self) -> State {
+        State {
+            height: self.height,
+            time: self.time,
+            accounts: self.accounts.clone(),
+            balances: self.balances.clone(),
+            mandates: self.mandates.clone(),
+            root_funding: self.root_funding.clone(),
+            channels: self.channels.clone(),
+            pool: self.pool.clone(),
+            verifier: Arc::clone(&self.verifier),
+            agg_cover: self.agg_cover.clone(),
+            fee_micro: self.fee_micro,
+            fee_from: self.fee_from,
+            fees_burned: self.fees_burned,
+            fee_asset: self.fee_asset,
+            assets: self.assets.clone(),
+            pools: self.pools.clone(),
+            multi_pool_from: self.multi_pool_from,
+            mandate_asset_from: self.mandate_asset_from,
+            payword_cap_from: self.payword_cap_from,
+        }
+    }
+
     /// Rebuild a `State` from a snapshot. The verifier is the REJECT-ALL default —
     /// the node injects the real one exactly as it does after `from_genesis`. Callers
     /// MUST check `state_commitment()` against the recorded app_hash and refuse to

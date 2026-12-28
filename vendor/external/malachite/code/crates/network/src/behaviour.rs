@@ -14,6 +14,7 @@ use malachitebft_discovery as discovery;
 use malachitebft_metrics::Registry;
 use malachitebft_sync as sync;
 
+use crate::hk_limits::{self, HkLimits};
 use crate::{Config, GossipSubConfig};
 #[derive(Debug)]
 pub enum NetworkEvent {
@@ -61,9 +62,19 @@ impl From<discovery::NetworkEvent> for NetworkEvent {
     }
 }
 
+/// The connection limiter raises no event.
+impl From<std::convert::Infallible> for NetworkEvent {
+    fn from(event: std::convert::Infallible) -> Self {
+        match event {}
+    }
+}
+
 #[derive(NetworkBehaviour)]
 #[behaviour(to_swarm = "NetworkEvent")]
 pub struct Behaviour {
+    /// HK: the connection limits before the handshake. First, so that a pending inbound
+    /// connection meets them before any other member sees it.
+    pub hk_limits: HkLimits,
     pub identify: identify::Behaviour,
     pub ping: ping::Behaviour,
     pub gossipsub: Toggle<gossipsub::Behaviour>,
@@ -130,8 +141,18 @@ fn message_id(message: &gossipsub::Message) -> gossipsub::MessageId {
     gossipsub::MessageId::new(hasher.finish().to_be_bytes().as_slice())
 }
 
-fn gossipsub_config(config: GossipSubConfig, max_transmit_size: usize) -> gossipsub::Config {
-    gossipsub::ConfigBuilder::default()
+/// The gossip config. `relay_check` says whether the swarm loop gives a verdict on every
+/// message before it is relayed (`crate::hk_relay_check`): only then is the gossip crate
+/// told to wait for that verdict. Without it the gossip crate relays a message when it
+/// arrives. Nothing else of the config depends on it.
+fn gossipsub_config(
+    config: GossipSubConfig,
+    max_transmit_size: usize,
+    relay_check: bool,
+) -> gossipsub::Config {
+    let mut builder = gossipsub::ConfigBuilder::default();
+
+    builder
         .max_transmit_size(max_transmit_size)
         .opportunistic_graft_ticks(3)
         .heartbeat_interval(Duration::from_secs(1))
@@ -142,9 +163,13 @@ fn gossipsub_config(config: GossipSubConfig, max_transmit_size: usize) -> gossip
         .mesh_n_low(config.mesh_n_low)
         .mesh_outbound_min(config.mesh_outbound_min)
         .mesh_n(config.mesh_n)
-        .message_id_fn(message_id)
-        .build()
-        .unwrap()
+        .message_id_fn(message_id);
+
+    if relay_check {
+        builder.validate_messages();
+    }
+
+    builder.build().unwrap()
 }
 
 impl Behaviour {
@@ -170,15 +195,32 @@ impl Behaviour {
 
         let enable_gossipsub = config.pubsub_protocol.is_gossipsub() && config.enable_consensus;
         let gossipsub = enable_gossipsub.then(|| {
-            gossipsub::Behaviour::new(
+            // HK: with the check before relay on (`hk_set_relay_check`, the default) the
+            // gossip crate relays a message only after the swarm loop accepted it; the loop
+            // reads the same switch and gives every message one verdict (see
+            // `handle_gossipsub_event` in lib.rs). With it off the gossip crate relays a
+            // message when it arrives and asks for no verdict.
+            let mut gossipsub: gossipsub::Behaviour = gossipsub::Behaviour::new(
                 gossipsub::MessageAuthenticity::Signed(keypair.clone()),
-                gossipsub_config(config.gossipsub, config.pubsub_max_size),
+                gossipsub_config(
+                    config.gossipsub,
+                    config.pubsub_max_size,
+                    crate::hk_relay_check(),
+                ),
             )
             .unwrap()
             .with_metrics(
                 registry.sub_registry_with_prefix("gossipsub"),
                 Default::default(),
-            )
+            );
+
+            // HK: a peer exists for gossip only once the swarm loop has admitted it: it
+            // identified on our genesis and was placed (see `hk_gate` in lib.rs). The
+            // operator's switch `hk_set_gossip_gate(false)` leaves the gate off; every peer
+            // is then served from its first connection.
+            gossipsub.hk_require_admission(crate::hk_gossip_gate());
+
+            gossipsub
         });
 
         let enable_broadcast = (config.pubsub_protocol.is_broadcast() && config.enable_consensus)
@@ -186,7 +228,12 @@ impl Behaviour {
         let broadcast = enable_broadcast.then(|| {
             broadcast::Behaviour::new_with_metrics(
                 broadcast::Config {
-                    max_buf_size: config.pubsub_max_size,
+                    // HK: while consensus runs over gossip the carrier carries the sync
+                    // status only, and its frame bound is the small one.
+                    max_buf_size: hk_limits::carrier_max_size(
+                        config.pubsub_protocol.is_gossipsub(),
+                        config.pubsub_max_size,
+                    ),
                 },
                 registry.sub_registry_with_prefix("broadcast"),
             )
@@ -194,7 +241,10 @@ impl Behaviour {
 
         let sync = if config.enable_sync {
             Some(sync::Behaviour::new_with_metrics(
-                sync::Config::default().with_max_response_size(config.rpc_max_size),
+                // HK: a sync request names a range of heights; its bound is the small one.
+                sync::Config::default()
+                    .with_max_response_size(config.rpc_max_size)
+                    .with_max_request_size(hk_limits::SYNC_REQUEST_MAX_SIZE),
                 config.protocol_names.sync.clone(),
                 registry.sub_registry_with_prefix("sync"),
             )?)
@@ -213,7 +263,13 @@ impl Behaviour {
             None
         };
 
+        // HK: the limiter takes the numbers in effect and the configured persistent
+        // addresses. It follows every inbound connection and refuses none until the swarm
+        // loop switches refusing on (`HkLimits::set_enforcing`).
+        let hk_limits = HkLimits::new(hk_limits::hk_p2p_limits(), &config.persistent_peers);
+
         Ok(Self {
+            hk_limits,
             identify,
             ping,
             sync: Toggle::from(sync),
@@ -221,5 +277,39 @@ impl Behaviour {
             broadcast: Toggle::from(broadcast),
             discovery: Toggle::from(discovery),
         })
+    }
+}
+
+#[cfg(test)]
+mod hk_tests {
+    use super::*;
+
+    #[test]
+    fn the_gossip_config_waits_for_a_verdict_only_while_the_check_before_relay_is_on() {
+        let size = 4 * 1024 * 1024;
+        let off = gossipsub_config(GossipSubConfig::default(), size, false);
+        let on = gossipsub_config(GossipSubConfig::default(), size, true);
+
+        // Off: a message is relayed when it arrives. On: only after its verdict.
+        assert!(!off.validate_messages());
+        assert!(on.validate_messages());
+
+        // Everything else is the same config with the check on and off.
+        let defaults = GossipSubConfig::default();
+        for config in [&off, &on] {
+            assert_eq!(config.max_transmit_size(), size);
+            assert!(matches!(
+                config.validation_mode(),
+                gossipsub::ValidationMode::Strict
+            ));
+            assert_eq!(config.heartbeat_interval(), Duration::from_secs(1));
+            assert_eq!(config.opportunistic_graft_ticks(), 3);
+            assert_eq!(config.history_gossip(), 3);
+            assert_eq!(config.history_length(), 5);
+            assert_eq!(config.mesh_n(), defaults.mesh_n);
+            assert_eq!(config.mesh_n_high(), defaults.mesh_n_high);
+            assert_eq!(config.mesh_n_low(), defaults.mesh_n_low);
+            assert_eq!(config.mesh_outbound_min(), defaults.mesh_outbound_min);
+        }
     }
 }

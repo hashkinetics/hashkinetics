@@ -1,3 +1,4 @@
+use libp2p::PeerId;
 use tracing::info;
 
 use crate::{Discovery, DiscoveryClient};
@@ -23,11 +24,20 @@ where
             .sum()
     }
 
+    /// A connected peer that needs no place of the pool (dialled or listed) is counted
+    /// with the inbound peers, unless it is counted as inbound or outbound already.
+    fn hk_exempt_counts_as_inbound(&self, peer_id: &PeerId) -> bool {
+        self.hk_exempt_peers.contains(peer_id)
+            && !self.inbound_peers.contains(peer_id)
+            && !self.outbound_peers.contains_key(peer_id)
+    }
+
     fn inbound_connections_len(&self) -> usize {
         self.active_connections
             .iter()
             .filter_map(|(peer_id, connection_ids)| {
-                if self.inbound_peers.contains(peer_id) {
+                if self.inbound_peers.contains(peer_id) || self.hk_exempt_counts_as_inbound(peer_id)
+                {
                     Some(connection_ids.len())
                 } else {
                     None
@@ -41,7 +51,12 @@ where
         let num_active_connections = self.total_active_connections_len();
         let num_outbound_peers = self.outbound_peers.len();
         let num_outbound_connections = self.outbound_connections_len();
-        let num_inbound_peers = self.inbound_peers.len();
+        let num_inbound_peers = self.inbound_peers.len()
+            + self
+                .hk_exempt_peers
+                .iter()
+                .filter(|peer_id| self.hk_exempt_counts_as_inbound(peer_id))
+                .count();
         let num_inbound_connections = self.inbound_connections_len();
         let num_ephemeral_peers = self
             .active_connections

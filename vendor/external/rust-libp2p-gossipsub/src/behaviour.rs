@@ -61,7 +61,7 @@ use crate::{
     mcache::MessageCache,
     peer_score::{PeerScore, PeerScoreParams, PeerScoreState, PeerScoreThresholds, RejectReason},
     protocol::SIGNING_PREFIX,
-    rpc::Sender,
+    rpc::{Sender, MAX_PENDING_FORWARD_BYTES, MAX_PENDING_PUBLISH_BYTES},
     rpc_proto::proto,
     subscription_filter::{
         AllowAllSubscriptionFilter, MaxCountSubscriptionFilter, TopicSubscriptionFilter,
@@ -173,6 +173,34 @@ pub enum Event {
         /// The types and amounts of failed messages that are occurring for this peer.
         failed_messages: FailedMessages,
     },
+}
+
+/// HK admission gate: what the gate held back, counted in entries of frames. See
+/// [`Behaviour::hk_require_admission`].
+///
+/// These are numbers to read. No connection is closed and no peer is scored for any of them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HkGateCounts {
+    /// Subscribe and unsubscribe entries received from peers outside the gate. They take no
+    /// effect while the peer is outside.
+    pub subscriptions: u64,
+    /// Messages received from peers outside the gate. None was delivered, cached or forwarded.
+    pub messages: u64,
+    /// Control entries (IHAVE, IWANT, GRAFT, PRUNE, IDONTWANT) received from peers outside the
+    /// gate. None was acted on.
+    pub control: u64,
+    /// Entries of this node that were not queued, because their peer was outside the gate.
+    pub sends: u64,
+}
+
+impl HkGateCounts {
+    /// Adds `other` to these counts.
+    fn add_counts(&mut self, other: &HkGateCounts) {
+        self.subscriptions = self.subscriptions.saturating_add(other.subscriptions);
+        self.messages = self.messages.saturating_add(other.messages);
+        self.control = self.control.saturating_add(other.control);
+        self.sends = self.sends.saturating_add(other.sends);
+    }
 }
 
 /// A data structure for storing configuration for publishing messages. See [`MessageAuthenticity`]
@@ -355,6 +383,37 @@ pub struct Behaviour<
 
     /// Tracks recently sent `IWANT` messages and checks if peers respond to them.
     gossip_promises: GossipPromises,
+
+    /// HK admission gate: whether a peer must be admitted before it exists for gossip. Off
+    /// unless [`Behaviour::hk_require_admission`] turns it on; while it is off the fields below
+    /// change nothing.
+    hk_admission: bool,
+
+    /// HK admission gate: the admitted peers.
+    hk_admitted: HashSet<PeerId>,
+
+    /// HK admission gate: for each connected peer outside the gate, the topics this node has
+    /// joined to which that peer said it is subscribed. Applied when the peer is admitted.
+    hk_stash: HashMap<PeerId, BTreeSet<TopicHash>>,
+
+    /// HK admission gate: what was held back for each connected peer outside the gate.
+    hk_outside: HashMap<PeerId, HkGateCounts>,
+
+    /// HK admission gate: what was held back since this behaviour was created.
+    hk_outside_total: HkGateCounts,
+
+    /// HK peer queues: the number of published messages that were not queued for a peer because
+    /// of the bound in bytes of its published messages, for all peers together since this
+    /// behaviour was created. The number for one peer is kept with its queue.
+    hk_publishes_over_bound_total: u64,
+
+    /// HK peer queues: the same for forwarded messages and their bound in bytes.
+    hk_forwards_over_bound_total: u64,
+
+    /// HK: the number of connection handlers that reported that they stopped, for all peers
+    /// together since this behaviour was created. The number for one peer is kept with its
+    /// queue.
+    hk_handlers_stopped_total: u64,
 }
 
 impl<D, F> Behaviour<D, F>
@@ -467,6 +526,14 @@ where
             data_transform,
             failed_messages: Default::default(),
             gossip_promises: Default::default(),
+            hk_admission: false,
+            hk_admitted: HashSet::new(),
+            hk_stash: HashMap::new(),
+            hk_outside: HashMap::new(),
+            hk_outside_total: HkGateCounts::default(),
+            hk_publishes_over_bound_total: 0,
+            hk_forwards_over_bound_total: 0,
+            hk_handlers_stopped_total: 0,
         })
     }
 
@@ -917,6 +984,406 @@ where
     pub fn remove_blacklisted_peer(&mut self, peer_id: &PeerId) {
         if self.blacklisted_peers.remove(peer_id) {
             tracing::debug!(peer=%peer_id, "Peer has been removed from the blacklist");
+        }
+    }
+
+    /// HK admission gate: turns the gate on or off. It is off when a behaviour is created.
+    ///
+    /// With the gate on, a peer exists for gossip only once [`Self::hk_admit_peer`] has marked
+    /// it. To a peer outside the gate this node sends nothing: no subscription, no message and
+    /// no control entry. What such a peer sends takes no effect: its messages and control
+    /// entries are dropped, and of its subscriptions only the topics this node has joined are
+    /// kept aside for the moment it is admitted. All of it is counted, see [`HkGateCounts`].
+    ///
+    /// With the gate off every peer is served from its first connection and a mark changes
+    /// nothing.
+    ///
+    /// The switch is meant to be set once, before the first connection. Set later, it moves
+    /// the connected peers that carry no mark out of gossip (on) or into it (off).
+    pub fn hk_require_admission(&mut self, required: bool) {
+        if self.hk_admission == required {
+            return;
+        }
+        self.hk_admission = required;
+
+        let unmarked = self
+            .connected_peers
+            .keys()
+            .filter(|peer_id| !self.hk_admitted.contains(*peer_id))
+            .copied()
+            .collect::<Vec<_>>();
+        for peer_id in unmarked {
+            if required {
+                self.hk_take_out_of_gossip(&peer_id);
+            } else {
+                self.hk_bring_into_gossip(&peer_id);
+            }
+        }
+        if !required {
+            self.hk_stash.clear();
+        }
+    }
+
+    /// HK admission gate: whether the gate is on.
+    pub fn hk_admission_required(&self) -> bool {
+        self.hk_admission
+    }
+
+    /// HK admission gate: marks a connected peer as admitted. Returns `true` when the peer is
+    /// connected and carried no mark; a second call, or a call for a peer without a
+    /// connection, changes nothing and returns `false`.
+    ///
+    /// With the gate on, this node's subscriptions go to the peer FIRST; THEN the topics the
+    /// peer named while it was outside the gate are applied, which may add it to a mesh and
+    /// queue a GRAFT behind the subscriptions. From here on every connection of this peer id
+    /// is served, until [`Self::hk_unadmit_peer`] or [`Self::hk_peer_gone`] takes the mark
+    /// away.
+    pub fn hk_admit_peer(&mut self, peer_id: &PeerId) -> bool {
+        if !self.connected_peers.contains_key(peer_id) {
+            return false;
+        }
+        if !self.hk_admitted.insert(*peer_id) {
+            return false;
+        }
+        if self.hk_admission {
+            self.hk_bring_into_gossip(peer_id);
+        }
+        true
+    }
+
+    /// HK admission gate: takes the mark away from a peer. Returns `true` when the peer carried
+    /// one.
+    ///
+    /// With the gate on, a peer that is still connected leaves every mesh, every fanout set
+    /// and the topic tables, and nothing more is sent to it. The topics it was subscribed to
+    /// are kept aside, so a later [`Self::hk_admit_peer`] restores them.
+    pub fn hk_unadmit_peer(&mut self, peer_id: &PeerId) -> bool {
+        if !self.hk_admitted.remove(peer_id) {
+            return false;
+        }
+        if self.hk_admission {
+            self.hk_take_out_of_gossip(peer_id);
+        }
+        true
+    }
+
+    /// HK admission gate: to be called when the LAST connection of a peer is gone. Drops the
+    /// peer's mark, the topics kept aside for it and its counts, so a later connection of the
+    /// same peer id starts outside the gate.
+    ///
+    /// This is the one place where a mark ends with its connections: the behaviour does not
+    /// drop it on its own when a connection closes.
+    pub fn hk_peer_gone(&mut self, peer_id: &PeerId) {
+        self.hk_unadmit_peer(peer_id);
+        self.hk_stash.remove(peer_id);
+        self.hk_outside.remove(peer_id);
+    }
+
+    /// HK admission gate: whether the peer carries the mark.
+    pub fn hk_is_admitted(&self, peer_id: &PeerId) -> bool {
+        self.hk_admitted.contains(peer_id)
+    }
+
+    /// HK admission gate: the peers that carry the mark.
+    pub fn hk_admitted_peers(&self) -> impl Iterator<Item = &PeerId> {
+        self.hk_admitted.iter()
+    }
+
+    /// HK admission gate: what the gate held back since this behaviour was created, for all
+    /// peers together.
+    pub fn hk_gate_counts(&self) -> HkGateCounts {
+        self.hk_outside_total
+    }
+
+    /// HK admission gate: what the gate held back for one connected peer. All zero for a peer
+    /// for which nothing was held back, and again after [`Self::hk_peer_gone`].
+    pub fn hk_gate_counts_of(&self, peer_id: &PeerId) -> HkGateCounts {
+        self.hk_outside.get(peer_id).copied().unwrap_or_default()
+    }
+
+    /// HK admission gate: what the gate held back, for each connected peer that has a count.
+    pub fn hk_gate_counts_by_peer(&self) -> impl Iterator<Item = (&PeerId, &HkGateCounts)> {
+        self.hk_outside.iter()
+    }
+
+    /// HK: releases one message id from the cache of seen messages, so that a later copy of
+    /// that message is handled as a new message. Returns `true` when the id was held.
+    ///
+    /// For a message the application has set aside without a verdict on its content, after it
+    /// reported [`MessageAcceptance::Ignore`] for it: the copy another peer delivers later is
+    /// then delivered to the application again.
+    pub fn hk_release_message_id(&mut self, msg_id: &MessageId) -> bool {
+        self.duplicate_cache.remove(msg_id)
+    }
+
+    /// HK peer queues: the bound, in payload bytes, of the forwarded messages that wait for one
+    /// peer. A forwarded message that would pass it is not queued and is counted, as with a
+    /// full queue; one that finds no other forwarded message waiting is queued whatever its
+    /// size.
+    pub fn hk_forward_bytes_bound(&self) -> usize {
+        MAX_PENDING_FORWARD_BYTES
+    }
+
+    /// HK peer queues: the bound, in payload bytes, of the published messages that wait for one
+    /// peer. It is their own: forwarded messages that wait never count against it. A published
+    /// message that would pass it is not queued and is counted, and [`Self::publish`] answers
+    /// as with a full queue; one that finds no other published message waiting is queued
+    /// whatever its size.
+    pub fn hk_publish_bytes_bound(&self) -> usize {
+        MAX_PENDING_PUBLISH_BYTES
+    }
+
+    /// HK peer queues: the payload bytes of the published messages that wait for a connected
+    /// peer. Zero for a peer without a connection.
+    pub fn hk_waiting_publish_bytes(&self, peer_id: &PeerId) -> usize {
+        self.connected_peers
+            .get(peer_id)
+            .map_or(0, |peer| peer.sender.hk_publish_bytes())
+    }
+
+    /// HK peer queues: the payload bytes of the forwarded messages that wait for a connected
+    /// peer. Zero for a peer without a connection.
+    pub fn hk_waiting_forward_bytes(&self, peer_id: &PeerId) -> usize {
+        self.connected_peers
+            .get(peer_id)
+            .map_or(0, |peer| peer.sender.hk_forward_bytes())
+    }
+
+    /// HK peer queues: the measure of a peer that takes nothing. Since when a published or a
+    /// forwarded message waits for the peer and no entry of its queue was handed to one of its
+    /// streams. `None` while no such message waits, and for a peer without a connection.
+    ///
+    /// The measure starts when the first published or forwarded message joins an empty queue,
+    /// starts anew each time an entry is handed to a stream while such a message still waits,
+    /// and ends when none waits. A message that is dropped past its timeout was not handed to
+    /// a stream: it lowers what waits and leaves the measure as it is. Control and gossip
+    /// entries do not count as waiting.
+    ///
+    /// This is a number to read. Nothing is closed and nothing is refused for it here.
+    pub fn hk_stalled_since(&self, peer_id: &PeerId) -> Option<Instant> {
+        self.connected_peers
+            .get(peer_id)
+            .and_then(|peer| peer.sender.hk_stalled_since())
+    }
+
+    /// HK peer queues: [`Self::hk_stalled_since`] as the time that has passed since then.
+    pub fn hk_stalled_for(&self, peer_id: &PeerId) -> Option<Duration> {
+        self.hk_stalled_since(peer_id)
+            .map(|since| Instant::now().saturating_duration_since(since))
+    }
+
+    /// HK peer queues: every connected peer for which [`Self::hk_stalled_since`] has a value,
+    /// with the time that has passed since then.
+    pub fn hk_stalled_peers(&self) -> Vec<(PeerId, Duration)> {
+        let now = Instant::now();
+        self.connected_peers
+            .iter()
+            .filter_map(|(peer_id, peer)| {
+                peer.sender
+                    .hk_stalled_since()
+                    .map(|since| (*peer_id, now.saturating_duration_since(since)))
+            })
+            .collect()
+    }
+
+    /// HK peer queues: the number of entries of a connected peer's queue that were handed to
+    /// one of its streams, since its first connection. Zero for a peer without a connection.
+    pub fn hk_entries_taken(&self, peer_id: &PeerId) -> u64 {
+        self.connected_peers
+            .get(peer_id)
+            .map_or(0, |peer| peer.sender.hk_taken())
+    }
+
+    /// HK peer queues: the number of published messages that were not queued for a connected
+    /// peer because of [`Self::hk_publish_bytes_bound`], since its first connection. Zero for
+    /// a peer without a connection. Each of them is also in the numbers of the `SlowPeer`
+    /// event, as a message that found its queue full.
+    pub fn hk_publishes_over_bound_of(&self, peer_id: &PeerId) -> u64 {
+        self.connected_peers
+            .get(peer_id)
+            .map_or(0, |peer| peer.sender.hk_publishes_over_bound())
+    }
+
+    /// HK peer queues: the number of forwarded messages that were not queued for a connected
+    /// peer because of [`Self::hk_forward_bytes_bound`], since its first connection. Zero for
+    /// a peer without a connection. Each of them is also in the numbers of the `SlowPeer`
+    /// event, as a message that found its queue full.
+    pub fn hk_forwards_over_bound_of(&self, peer_id: &PeerId) -> u64 {
+        self.connected_peers
+            .get(peer_id)
+            .map_or(0, |peer| peer.sender.hk_forwards_over_bound())
+    }
+
+    /// HK peer queues: the number of published messages that were not queued because of
+    /// [`Self::hk_publish_bytes_bound`], for all peers together since this behaviour was
+    /// created.
+    pub fn hk_publishes_over_bound(&self) -> u64 {
+        self.hk_publishes_over_bound_total
+    }
+
+    /// HK peer queues: the number of forwarded messages that were not queued because of
+    /// [`Self::hk_forward_bytes_bound`], for all peers together since this behaviour was
+    /// created.
+    pub fn hk_forwards_over_bound(&self) -> u64 {
+        self.hk_forwards_over_bound_total
+    }
+
+    /// HK: the number of connection handlers of a connected peer that reported that they
+    /// stopped for the life of their connection, because the highest number of substream
+    /// attempts was reached. Counted since the peer's first connection; zero for a peer
+    /// without a connection. Such a connection carries no gossip any more; it is left as it
+    /// is.
+    pub fn hk_handlers_stopped_of(&self, peer_id: &PeerId) -> u64 {
+        self.connected_peers
+            .get(peer_id)
+            .map_or(0, |peer| peer.sender.hk_handlers_stopped())
+    }
+
+    /// HK: the number of connection handlers that reported that they stopped, for all peers
+    /// together since this behaviour was created.
+    pub fn hk_handlers_stopped(&self) -> u64 {
+        self.hk_handlers_stopped_total
+    }
+
+    /// HK admission gate: brings a connected peer into gossip. This node's subscriptions are
+    /// queued first, then the topics kept aside for the peer are applied as its subscriptions.
+    fn hk_bring_into_gossip(&mut self, peer_id: &PeerId) {
+        // As at connection time, nothing is announced to a blacklisted peer.
+        if !self.blacklisted_peers.contains(peer_id) {
+            for topic_hash in self.mesh.keys().cloned().collect::<Vec<_>>() {
+                self.send_message(*peer_id, RpcOut::Subscribe(topic_hash));
+            }
+        }
+
+        if let Some(topics) = self.hk_stash.remove(peer_id) {
+            let subscriptions = topics
+                .into_iter()
+                .map(|topic_hash| Subscription {
+                    action: SubscriptionAction::Subscribe,
+                    topic_hash,
+                })
+                .collect::<Vec<_>>();
+            if !subscriptions.is_empty() {
+                self.handle_received_subscriptions(&subscriptions, peer_id);
+            }
+        }
+    }
+
+    /// HK admission gate: takes a connected peer out of gossip: out of every mesh, every fanout
+    /// set and the topic tables. No PRUNE is sent and no backoff is recorded. The topics this
+    /// node has joined to which the peer was subscribed are kept aside.
+    fn hk_take_out_of_gossip(&mut self, peer_id: &PeerId) {
+        let Some(peer) = self.connected_peers.get(peer_id) else {
+            return;
+        };
+        let topics = peer.topics.clone();
+
+        // The meshes first, while the peer's topic set is whole, so that its connection handler
+        // is told when the peer has left its last mesh.
+        let meshes = self
+            .mesh
+            .iter()
+            .filter(|(_, peers)| peers.contains(peer_id))
+            .map(|(topic_hash, _)| topic_hash.clone())
+            .collect::<Vec<_>>();
+        for topic_hash in &meshes {
+            if let Some(mesh_peers) = self.mesh.get_mut(topic_hash) {
+                mesh_peers.remove(peer_id);
+            }
+            if let PeerScoreState::Active(peer_score) = &mut self.peer_score {
+                peer_score.prune(peer_id, topic_hash.clone());
+            }
+            #[cfg(feature = "metrics")]
+            if let Some(m) = self.metrics.as_mut() {
+                m.peers_removed(topic_hash, Churn::Unsub, 1);
+            }
+            peer_removed_from_mesh(
+                *peer_id,
+                topic_hash,
+                &self.mesh,
+                &mut self.events,
+                &self.connected_peers,
+            );
+        }
+
+        for fanout_peers in self.fanout.values_mut() {
+            fanout_peers.remove(peer_id);
+        }
+
+        for topic_hash in &topics {
+            #[cfg(feature = "metrics")]
+            if let Some(m) = self.metrics.as_mut() {
+                m.dec_topic_peers(topic_hash);
+            }
+            self.events
+                .push_back(ToSwarm::GenerateEvent(Event::Unsubscribed {
+                    peer_id: *peer_id,
+                    topic: topic_hash.clone(),
+                }));
+        }
+        if let Some(peer) = self.connected_peers.get_mut(peer_id) {
+            peer.topics.clear();
+        }
+
+        let kept = topics
+            .into_iter()
+            .filter(|topic_hash| self.mesh.contains_key(topic_hash))
+            .collect::<BTreeSet<_>>();
+        if !kept.is_empty() {
+            self.hk_stash.insert(*peer_id, kept);
+        }
+    }
+
+    /// HK admission gate: a frame of a connected peer outside the gate. Of its subscriptions
+    /// the last word per topic this node has joined is kept aside; everything is counted and
+    /// nothing else is done with it.
+    fn hk_received_outside(
+        &mut self,
+        peer_id: &PeerId,
+        subscriptions: &[Subscription],
+        messages: usize,
+        control: usize,
+    ) {
+        if self.connected_peers.contains_key(peer_id) {
+            for subscription in subscriptions {
+                match subscription.action {
+                    SubscriptionAction::Subscribe => {
+                        if self.mesh.contains_key(&subscription.topic_hash) {
+                            self.hk_stash
+                                .entry(*peer_id)
+                                .or_default()
+                                .insert(subscription.topic_hash.clone());
+                        }
+                    }
+                    SubscriptionAction::Unsubscribe => {
+                        if let Some(topics) = self.hk_stash.get_mut(peer_id) {
+                            topics.remove(&subscription.topic_hash);
+                        }
+                    }
+                }
+            }
+        }
+
+        self.hk_count_outside(
+            peer_id,
+            HkGateCounts {
+                subscriptions: subscriptions.len() as u64,
+                messages: messages as u64,
+                control: control as u64,
+                sends: 0,
+            },
+        );
+    }
+
+    /// HK admission gate: adds to the counts of what was held back. The count by peer is kept
+    /// for connected peers only, so [`Self::hk_peer_gone`] ends it.
+    fn hk_count_outside(&mut self, peer_id: &PeerId, counts: HkGateCounts) {
+        self.hk_outside_total.add_counts(&counts);
+        if self.connected_peers.contains_key(peer_id) {
+            self.hk_outside
+                .entry(*peer_id)
+                .or_default()
+                .add_counts(&counts);
         }
     }
 
@@ -2971,6 +3438,21 @@ where
     /// sending the message failed due to the channel to the connection handler being
     /// full (which indicates a slow peer).
     fn send_message(&mut self, peer_id: PeerId, rpc: RpcOut) -> bool {
+        // HK admission gate: with the gate on, nothing is queued for a peer that is not
+        // admitted. The test stands before the metric of sent messages and before the queue: an
+        // entry held back here is neither a sent message nor a failed one. It has a count of
+        // its own.
+        if self.hk_admission && !self.hk_admitted.contains(&peer_id) {
+            self.hk_count_outside(
+                &peer_id,
+                HkGateCounts {
+                    sends: 1,
+                    ..Default::default()
+                },
+            );
+            return false;
+        }
+
         #[cfg(feature = "metrics")]
         if let Some(m) = self.metrics.as_mut() {
             if let RpcOut::Publish { ref message, .. } | RpcOut::Forward { ref message, .. } = rpc {
@@ -2990,8 +3472,32 @@ where
             return false;
         }
 
+        // HK peer queues: what the bounds in bytes hold back is also counted for all peers
+        // together. The peer's own numbers are read before and after the attempt.
+        let hk_over_bound_before = (
+            peer.sender.hk_publishes_over_bound(),
+            peer.sender.hk_forwards_over_bound(),
+        );
+
         // Try sending the message to the connection handler.
-        match peer.sender.send_message(rpc) {
+        let hk_sent = peer.sender.send_message(rpc);
+
+        let hk_publishes_held_back = peer
+            .sender
+            .hk_publishes_over_bound()
+            .saturating_sub(hk_over_bound_before.0);
+        let hk_forwards_held_back = peer
+            .sender
+            .hk_forwards_over_bound()
+            .saturating_sub(hk_over_bound_before.1);
+        self.hk_publishes_over_bound_total = self
+            .hk_publishes_over_bound_total
+            .saturating_add(hk_publishes_held_back);
+        self.hk_forwards_over_bound_total = self
+            .hk_forwards_over_bound_total
+            .saturating_add(hk_forwards_held_back);
+
+        match hk_sent {
             Ok(()) => true,
             Err(rpc) => {
                 // Sending failed because the channel is full.
@@ -3403,10 +3909,32 @@ where
                     }
                 }
             }
+            HandlerEvent::SubstreamAttemptsExhausted => {
+                // HK: the handler of one connection of this peer has stopped for the life of
+                // that connection. It is counted, for the peer and for all peers together.
+                // Nothing else is done here: the connection stays as it is.
+                self.hk_handlers_stopped_total = self.hk_handlers_stopped_total.saturating_add(1);
+                if let Some(peer) = self.connected_peers.get(&propagation_source) {
+                    peer.sender.hk_handler_stopped();
+                }
+            }
             HandlerEvent::Message {
                 rpc,
                 invalid_messages,
             } => {
+                // HK admission gate: with the gate on, a frame of a peer that is not admitted
+                // takes no effect. Its subscriptions are kept aside for the moment the peer is
+                // admitted, its messages and control entries are dropped, and all are counted.
+                if self.hk_admission && !self.hk_admitted.contains(&propagation_source) {
+                    self.hk_received_outside(
+                        &propagation_source,
+                        &rpc.subscriptions,
+                        rpc.messages.len() + invalid_messages.len(),
+                        rpc.control_msgs.len(),
+                    );
+                    return;
+                }
+
                 // Handle the gossipsub RPC
 
                 // Handle subscriptions

@@ -1,9 +1,12 @@
+use std::time::Duration;
+
 use libp2p::{identify, swarm::ConnectionId, PeerId, Swarm};
 use tracing::{debug, info, warn};
 
 use crate::config::BootstrapProtocol;
 use crate::OutboundState;
 use crate::{request::RequestData, Discovery, DiscoveryClient, State};
+use crate::{HkAdmission, HkNewPeer, HK_CLOSE_GRACE, HK_POOL_CONNECTIONS_PER_PEER};
 
 impl<C> Discovery<C>
 where
@@ -241,5 +244,232 @@ where
         self.update_discovery_metrics();
 
         is_already_connected
+    }
+
+    /// `handle_new_peer` with the pool of inbound places and a three-way answer. Use
+    /// either this function or `handle_new_peer` for the peers of one node, not both.
+    ///
+    /// With discovery disabled:
+    /// - a peer that is dialled or listed takes no place and is never refused for one
+    ///   (`HkAdmission::Exempt`);
+    /// - any other peer is admitted while it holds a place already or a place is free
+    ///   (`HkAdmission::Admitted`), and is refused otherwise (`HkAdmission::Refused`);
+    /// - a peer that holds a place keeps at most `HK_POOL_CONNECTIONS_PER_PEER`
+    ///   connections, a dialled or listed peer `Config::max_connections_per_peer`;
+    /// - when a connection is one too many for its id, the newest connections are the
+    ///   kept ones: the oldest kept connection of the id gives way and is queued to be
+    ///   closed after `HK_CLOSE_GRACE`, and a connection that waits for its close is
+    ///   not kept again in its place;
+    /// - a connection of a refused peer is queued to be closed after `HK_CLOSE_GRACE`;
+    /// - the close of one connection is queued once, however often the peer identifies
+    ///   on that connection while the close waits;
+    /// - a place is held until no connection of the peer is left (`hk_peer_gone`).
+    ///
+    /// With discovery enabled the selection of outbound, inbound and ephemeral peers
+    /// stands as it is: no place is given or refused, and a dialled or listed peer is
+    /// not closed as an ephemeral one.
+    pub fn hk_handle_new_peer(
+        &mut self,
+        swarm: &mut Swarm<C>,
+        connection_id: ConnectionId,
+        peer_id: PeerId,
+        info: identify::Info,
+    ) -> HkNewPeer {
+        if self.is_enabled() {
+            let is_already_connected = self.handle_new_peer(swarm, connection_id, peer_id, info);
+
+            let exempt = self.hk_is_exempt(&peer_id);
+            let kept = self
+                .active_connections
+                .get(&peer_id)
+                .is_some_and(|connection_ids| connection_ids.contains(&connection_id));
+
+            if exempt && kept {
+                self.hk_exempt_peers.insert(peer_id);
+            }
+
+            return HkNewPeer {
+                admission: if exempt {
+                    HkAdmission::Exempt
+                } else {
+                    HkAdmission::Admitted
+                },
+                is_already_connected,
+                close_after: if kept { None } else { Some(Duration::ZERO) },
+            };
+        }
+
+        let answer = self.hk_place_new_peer(connection_id, peer_id, info);
+
+        if let Some(grace) = answer.close_after {
+            self.hk_queue_close_once(peer_id, connection_id, grace);
+        }
+
+        answer
+    }
+
+    /// The part of `hk_handle_new_peer` for a node with discovery disabled: it decides
+    /// and records the standing of the peer, and leaves the queueing of a close to
+    /// the caller (`close_after` of the answer).
+    pub(crate) fn hk_place_new_peer(
+        &mut self,
+        connection_id: ConnectionId,
+        peer_id: PeerId,
+        info: identify::Info,
+    ) -> HkNewPeer {
+        let exempt = self.hk_is_exempt(&peer_id);
+
+        // Ignore identify intervals
+        if self
+            .active_connections
+            .get(&peer_id)
+            .is_some_and(|connection_ids| connection_ids.contains(&connection_id))
+        {
+            return HkNewPeer {
+                admission: if exempt {
+                    HkAdmission::Exempt
+                } else {
+                    HkAdmission::Admitted
+                },
+                is_already_connected: true,
+                close_after: None,
+            };
+        }
+
+        // Match peer against bootstrap nodes
+        self.update_bootstrap_node_peer_id(peer_id);
+
+        if self
+            .controller
+            .dial
+            .remove_in_progress(&connection_id)
+            .is_none()
+        {
+            // Remove any matching in progress connections to avoid dangling data
+            self.controller
+                .dial_remove_matching_in_progress_connections(&peer_id);
+        }
+
+        // The standing is read from the pool and from the connected peers that need
+        // no place, never from the connections
+        let has_standing =
+            self.inbound_peers.contains(&peer_id) || self.hk_exempt_peers.contains(&peer_id);
+
+        // A peer that needs a place and holds none is refused when none is free
+        if !exempt && !has_standing && self.inbound_peers.len() >= self.config.num_inbound_peers {
+            debug!(
+                peer = %peer_id, %connection_id,
+                "All places for public peers are taken, closing connection after {}s",
+                HK_CLOSE_GRACE.as_secs()
+            );
+
+            return HkNewPeer {
+                admission: HkAdmission::Refused,
+                is_already_connected: true,
+                close_after: Some(HK_CLOSE_GRACE),
+            };
+        }
+
+        let kept_connections = self
+            .active_connections
+            .get(&peer_id)
+            .map_or(0, |connection_ids| connection_ids.len());
+
+        let max_connections = if exempt {
+            self.config.max_connections_per_peer
+        } else {
+            self.config
+                .max_connections_per_peer
+                .min(HK_POOL_CONNECTIONS_PER_PEER)
+        };
+
+        // One connection too many for this id: the peer keeps its standing
+        if kept_connections >= max_connections {
+            // A connection that waits for its close is not kept again in the place of
+            // another one, and with no connection allowed per id none is kept at all:
+            // this connection is closed after the grace
+            if max_connections == 0 || self.hk_close_queued.contains(&connection_id) {
+                debug!(
+                    peer = %peer_id, %connection_id,
+                    "Peer holds the maximum number of connections for its id ({}), closing connection after {}s",
+                    max_connections,
+                    HK_CLOSE_GRACE.as_secs()
+                );
+
+                return HkNewPeer {
+                    admission: if !has_standing {
+                        HkAdmission::Refused
+                    } else if exempt {
+                        HkAdmission::Exempt
+                    } else {
+                        HkAdmission::Admitted
+                    },
+                    is_already_connected: true,
+                    close_after: Some(HK_CLOSE_GRACE),
+                };
+            }
+
+            // The newest connections are the kept ones: the oldest kept connection of
+            // the id gives way to this one and is closed after the grace. A connection
+            // that carries nothing any more does not stand in the way of a new one
+            debug!(
+                peer = %peer_id, %connection_id,
+                "Peer holds the maximum number of connections for its id ({}), its oldest kept connection gives way",
+                max_connections
+            );
+
+            self.hk_close_oldest_kept(peer_id, max_connections - 1);
+        }
+
+        match self.discovered_peers.insert(peer_id, info) {
+            Some(_) => {
+                info!(
+                    peer = %peer_id, %connection_id,
+                    "New connection from known peer",
+                );
+            }
+            None => {
+                info!(
+                    peer = %peer_id, %connection_id,
+                    "Discovered peer",
+                );
+
+                self.metrics.increment_total_discovered();
+            }
+        }
+
+        self.active_connections
+            .entry(peer_id)
+            .or_default()
+            .push(connection_id);
+
+        let admission = if exempt {
+            // A peer that is dialled or listed takes no place
+            self.inbound_peers.remove(&peer_id);
+            self.hk_exempt_peers.insert(peer_id);
+
+            HkAdmission::Exempt
+        } else {
+            self.hk_exempt_peers.remove(&peer_id);
+            self.inbound_peers.insert(peer_id);
+
+            HkAdmission::Admitted
+        };
+
+        debug!(
+            peer = %peer_id, %connection_id,
+            "Connection is kept, total connections: {}",
+            self.active_connections
+                .get(&peer_id)
+                .map_or(0, |connection_ids| connection_ids.len())
+        );
+
+        self.update_discovery_metrics();
+
+        HkNewPeer {
+            admission,
+            is_already_connected: kept_connections > 0,
+            close_after: None,
+        }
     }
 }

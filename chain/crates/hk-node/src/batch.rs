@@ -39,9 +39,20 @@ pub const MAX_BATCH_TX_BYTES: usize = 25 * 1024 * 1024;
 /// the rotation certificates (at most one per seated root, ≈ 16.4 KB each: the 16,224-byte
 /// root signature), the set-change certificates (≈ 16.3 KB per approval; only a supermajority
 /// of the seats can produce one), the batch framing (≤ 72 B) and the signed proposal's own (a
-/// 9,140-byte consensus signature and the ids). An allowance, not a cap: the compile-time
-/// check in mempool.rs keeps it free under `state::MAX_PROPOSAL_BYTES`.
+/// 9,140-byte consensus signature and the ids). The compile-time check in mempool.rs keeps it
+/// free under `state::MAX_PROPOSAL_BYTES`, and a block this node builds holds its certificates
+/// to [`CERT_BYTES`] of it (state.rs `build_batch`, `budget_certificates`).
 pub const PROPOSAL_HEADROOM: usize = 4 * 1024 * 1024;
+
+/// The most bytes of rotation and set-change certificates one block this node builds carries:
+/// the sum of each certificate's own encoding (`bincode::serialized_size`, the bytes it takes
+/// inside the batch). It is [`PROPOSAL_HEADROOM`] less 4,096 bytes, which stay free for the
+/// batch framing (at most 72 bytes) and a margin. Proposer-side, like `MAX_BATCH_TX_BYTES`:
+/// with the transactions held to that budget and the aggregate to the bundle door's bound,
+/// every block this node builds is smaller than `state::MAX_SYNC_SERVABLE_VALUE_BYTES`, the
+/// size its own vote rules take, at any number of seats. A certificate that does not fit a
+/// block stays queued for a later one.
+pub const CERT_BYTES: usize = PROPOSAL_HEADROOM - 4096;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Batch {
@@ -379,5 +390,67 @@ mod tests {
             assert_eq!(back.encoded_len(), encoding.len());
             assert_eq!(back.encoded_len() + 1, longer.len());
         }
+    }
+
+    /// The arithmetic the certificate budget rests on. A batch's encoding is the sum of its
+    /// parts and a fixed framing: each transaction's own encoding
+    /// (`mempool::tx_encoded_len`), the aggregate's bytes and each certificate's own encoding
+    /// (`bincode::serialized_size`), then 56 bytes of framing without set changes and 72 with
+    /// them. So a block whose certificates sum to at most `CERT_BYTES` keeps its certificates
+    /// and its framing inside `PROPOSAL_HEADROOM`.
+    #[test]
+    fn a_batch_is_its_parts_and_at_most_72_bytes_of_framing_and_the_certificate_budget_leaves_room_for_it() {
+        use hk_consensus::{Approval, HkPub, RotationCert, SetChange, SetChangeBody, SetChangeCert};
+        let rotation = RotationCert {
+            root_pk: vec![3u8; 48],
+            new_op_pk: HkPub(vec![4u8; 60]),
+            epoch: 2,
+            valid_from_height: 9,
+            root_sig: vec![5u8; 16224],
+        };
+        let cert = SetChangeCert {
+            body: SetChangeBody {
+                chain_id: "hashkinetics-devnet-1".into(),
+                change: SetChange::Admit { root_pk: vec![7u8; 48], public_key: HkPub(vec![9u8; 60]), voting_power: 1 },
+                not_before: 10,
+                not_after: 20,
+            },
+            approvals: vec![
+                Approval { root_pk: vec![1u8; 48], root_sig: vec![0u8; 16224] },
+                Approval { root_pk: vec![2u8; 48], root_sig: vec![0u8; 16224] },
+            ],
+        };
+        let parts = |b: &Batch| {
+            let txs: usize = b.txs.iter().map(crate::mempool::tx_encoded_len).sum();
+            let rotations: usize = b
+                .rotations
+                .iter()
+                .map(|c| bincode::serialized_size(c).expect("a certificate encodes") as usize)
+                .sum();
+            let set_changes: usize = b
+                .set_changes
+                .iter()
+                .map(|c| bincode::serialized_size(c).expect("a certificate encodes") as usize)
+                .sum();
+            txs + b.agg_proof.len() + rotations + set_changes
+        };
+        let plain = Batch {
+            parent_app_hash: [0x22; 32],
+            txs: vec![fat_tx(1024), fat_tx(0)],
+            rotations: vec![rotation.clone(), rotation],
+            agg_proof: vec![7u8; 300],
+            set_changes: vec![],
+        };
+        let with = Batch { set_changes: vec![cert.clone(), cert], ..plain.clone() };
+        // the parent, and one length word each for the transactions, the rotations and the
+        // aggregate
+        assert_eq!(plain.encode().len() - parts(&plain), 32 + 8 + 8 + 8);
+        // with set changes: the prefix and their length word beside those
+        assert_eq!(with.encode().len() - parts(&with), 8 + 32 + 8 + 8 + 8 + 8);
+        let empty = Batch { parent_app_hash: [0; 32], txs: vec![], rotations: vec![], agg_proof: vec![], set_changes: vec![] };
+        assert_eq!(empty.encode().len(), 56);
+
+        assert_eq!(PROPOSAL_HEADROOM - CERT_BYTES, 4096);
+        assert!(CERT_BYTES + 72 <= PROPOSAL_HEADROOM, "the certificates and the framing fit the allowance");
     }
 }

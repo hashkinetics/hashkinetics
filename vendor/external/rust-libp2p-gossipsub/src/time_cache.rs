@@ -164,6 +164,16 @@ where
     pub(crate) fn contains_key(&self, key: &Key) -> bool {
         self.map.contains_key(key)
     }
+
+    /// HK: removes one key and returns `true` when it was present. An absent key changes
+    /// nothing.
+    ///
+    /// The key's place in the list of expire times stays until its time comes. By then the key
+    /// is either absent, or present again with an expire time of its own, which
+    /// `remove_expired_keys` keeps.
+    pub(crate) fn remove(&mut self, key: &Key) -> bool {
+        self.map.remove(key).is_some()
+    }
 }
 
 pub(crate) struct DuplicateCache<Key>(TimeCache<Key, ()>);
@@ -191,6 +201,13 @@ where
 
     pub(crate) fn contains(&self, key: &Key) -> bool {
         self.0.contains_key(key)
+    }
+
+    /// HK: releases one key, so that a later `insert` of it returns `true` and holds it for a
+    /// whole time to live from that moment. Returns `true` when the key was present; an absent
+    /// key changes nothing.
+    pub(crate) fn remove(&mut self, key: &Key) -> bool {
+        self.0.remove(key)
     }
 }
 
@@ -226,5 +243,95 @@ mod test {
 
         // should be removed from the cache
         assert!(cache.insert("t"));
+    }
+
+    // HK: a key can be released from the cache.
+
+    #[test]
+    fn a_removed_key_is_new_again() {
+        let mut cache = DuplicateCache::new(Duration::from_secs(60));
+
+        assert!(cache.insert("t"));
+        assert!(!cache.insert("t"));
+
+        assert!(cache.remove(&"t"));
+        assert!(!cache.contains(&"t"));
+
+        // The key is taken as new, once.
+        assert!(cache.insert("t"));
+        assert!(!cache.insert("t"));
+        assert!(cache.contains(&"t"));
+    }
+
+    #[test]
+    fn removing_an_absent_key_changes_nothing() {
+        let mut cache = DuplicateCache::new(Duration::from_secs(60));
+        assert!(cache.insert("t"));
+
+        assert!(!cache.remove(&"e"));
+        assert!(!cache.contains(&"e"));
+        assert!(cache.contains(&"t"));
+        assert!(!cache.insert("t"));
+
+        // A key that was removed is absent as well.
+        assert!(cache.remove(&"t"));
+        assert!(!cache.remove(&"t"));
+        assert!(cache.insert("e"));
+    }
+
+    #[test]
+    fn a_key_inserted_again_after_its_removal_has_an_expire_time_of_its_own() {
+        let mut cache = DuplicateCache::new(Duration::from_secs(60));
+
+        assert!(cache.insert("t"));
+        let first_expiry = cache
+            .0
+            .list
+            .back()
+            .expect("the key was inserted")
+            .expires;
+        assert!(cache.remove(&"t"));
+
+        // The second insertion is later than the first by at least this pause.
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(cache.insert("t"));
+        let second_expiry = cache
+            .0
+            .list
+            .back()
+            .expect("the key was inserted again")
+            .expires;
+        assert!(second_expiry > first_expiry);
+
+        // When the time of the first insertion comes, the key stays.
+        cache.0.remove_expired_keys(first_expiry);
+        assert!(cache.contains(&"t"));
+
+        // When its own time comes, the key goes.
+        cache.0.remove_expired_keys(second_expiry);
+        assert!(!cache.contains(&"t"));
+        assert!(cache.0.list.is_empty());
+    }
+
+    #[test]
+    fn the_other_keys_expire_as_before_after_a_removal() {
+        let mut cache = DuplicateCache::new(Duration::from_secs(60));
+
+        assert!(cache.insert("t"));
+        assert!(cache.insert("e"));
+        let expiry = cache
+            .0
+            .list
+            .back()
+            .expect("two keys were inserted")
+            .expires;
+
+        assert!(cache.remove(&"t"));
+        assert!(cache.contains(&"e"));
+
+        cache.0.remove_expired_keys(expiry);
+        assert!(!cache.contains(&"e"));
+        assert!(!cache.contains(&"t"));
+        assert!(cache.0.list.is_empty());
     }
 }

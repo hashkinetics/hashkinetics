@@ -21,12 +21,36 @@ pub struct Behaviour {
 pub type Event = rpc::Event<RawRequest, RawResponse>;
 
 impl Behaviour {
+    /// HK: the most sync streams one connection carries at a time, the requests of both
+    /// directions counted together. A stream is held from the request to its response, or
+    /// to the request timeout when no response comes. A stream above the bound is not
+    /// served and its request ends at the requester's own timer; the connection stays.
+    /// A node asks one peer for at most `parallel_requests` ranges at a time, so two nodes
+    /// that ask each other use twice that number of streams
+    /// ([`Behaviour::hk_parallel_requests_fit`]).
+    pub const HK_MAX_CONCURRENT_STREAMS: usize = 16;
+
+    /// HK: whether two nodes that each hold `parallel_requests` sync requests in flight
+    /// with the other stay inside [`Behaviour::HK_MAX_CONCURRENT_STREAMS`] on their
+    /// connection.
+    pub const fn hk_parallel_requests_fit(parallel_requests: u64) -> bool {
+        parallel_requests <= (Self::HK_MAX_CONCURRENT_STREAMS as u64) / 2
+    }
+
+    /// HK: the settings of the request-response protocol under every sync behaviour: the
+    /// request timeout of `config` and the stream bound.
+    fn hk_rpc_config(config: &Config) -> rpc::Config {
+        rpc::Config::default()
+            .with_request_timeout(config.request_timeout)
+            .with_max_concurrent_streams(Self::HK_MAX_CONCURRENT_STREAMS)
+    }
+
     pub fn new(config: Config, sync_protocol: String) -> Result<Self> {
         let protocol = [(
             StreamProtocol::try_from_owned(sync_protocol)?,
             ProtocolSupport::Full,
         )];
-        let rpc_config = rpc::Config::default().with_request_timeout(config.request_timeout);
+        let rpc_config = Self::hk_rpc_config(&config);
 
         Ok(Self {
             rpc: rpc::Behaviour::with_codec(Codec::new(config), protocol, rpc_config),
@@ -43,7 +67,7 @@ impl Behaviour {
             StreamProtocol::try_from_owned(sync_protocol)?,
             ProtocolSupport::Full,
         )];
-        let rpc_config = rpc::Config::default().with_request_timeout(config.request_timeout);
+        let rpc_config = Self::hk_rpc_config(&config);
 
         Ok(Self {
             rpc: rpc::Behaviour::with_codec(Codec::new(config), protocol, rpc_config),
@@ -78,7 +102,7 @@ impl Behaviour {
             StreamProtocol::new("/malachitebft-sync/v1beta1"),
             ProtocolSupport::Full,
         )];
-        let rpc_config = rpc::Config::default().with_request_timeout(config.request_timeout);
+        let rpc_config = Self::hk_rpc_config(&config);
 
         Self {
             rpc: rpc::Behaviour::with_codec(Codec::new(config), protocol, rpc_config),

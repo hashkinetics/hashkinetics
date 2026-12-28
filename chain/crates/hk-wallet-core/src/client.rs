@@ -37,6 +37,55 @@ pub struct AssetMeta {
     pub paused: bool,
 }
 
+/// What a node answers for one transaction (`hk_getReceipt`) — the one reader of this crate
+/// for its three answers ([`Http::tx_answer`], [`TxAnswer::read`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TxAnswer {
+    /// The node holds a receipt of a committed block for the transaction: its detail (the
+    /// detail of a refusal begins with `rejected`).
+    OnChain { detail: String },
+    /// No receipt, and the node asked left the transaction out of a block it built, because
+    /// applying it to the chain's state at that moment would have been refused: the reason
+    /// in the chain's words, and the height of the block that node was building. The
+    /// transaction is in no block and took no nonce and no fee. The answer is that one
+    /// node's and it is NOT FINAL: another node's proposer may still include the
+    /// transaction, and then a receipt (applied or rejected) is answered for the same txid.
+    /// A wallet never shows this as a receipt and never takes it for success.
+    NotProposed { reason: String, height: u64 },
+    /// Neither: no receipt, and nothing said about the transaction.
+    Nothing,
+}
+
+impl TxAnswer {
+    /// One `hk_getReceipt` answer (the whole JSON body). A receipt wins over everything
+    /// beside it; "not proposed" is read only from `found: false` with an object that
+    /// carries a text `reason` and a whole, non-negative `height`; any other JSON — an error
+    /// body, a missing, null or malformed `not_proposed`, the answer of a node that does not
+    /// know the field — is [`TxAnswer::Nothing`]. Never panics.
+    pub fn read(v: &Value) -> Self {
+        let r = match v.get("result") {
+            Some(r) => r,
+            None => return TxAnswer::Nothing,
+        };
+        match r.get("found").and_then(|f| f.as_bool()) {
+            Some(true) => match r.get("detail").and_then(|d| d.as_str()) {
+                Some(detail) => TxAnswer::OnChain { detail: detail.to_string() },
+                None => TxAnswer::Nothing,
+            },
+            Some(false) => {
+                let left_out = r.get("not_proposed");
+                let reason = left_out.and_then(|n| n.get("reason")).and_then(|x| x.as_str());
+                let height = left_out.and_then(|n| n.get("height")).and_then(|x| x.as_u64());
+                match (reason, height) {
+                    (Some(reason), Some(height)) => TxAnswer::NotProposed { reason: reason.to_string(), height },
+                    _ => TxAnswer::Nothing,
+                }
+            }
+            None => TxAnswer::Nothing,
+        }
+    }
+}
+
 pub struct Http {
     pub ep: Endpoints,
 }
@@ -132,6 +181,8 @@ impl Http {
         read_asset_pages(|from| self.rpc_answer("hk_getAssets", json!({ "from": from })), ASSET_BUSY_PAUSE)
     }
 
+    /// The detail of the receipt of a committed block for `txid`, when the node holds one.
+    /// [`Http::tx_answer`] reads all three answers of `hk_getReceipt`.
     pub fn receipt(&self, txid: &str) -> Option<String> {
         let v = self.rpc("hk_getReceipt", json!({ "txid": txid })).ok()?;
         let r = v.get("result")?;
@@ -139,6 +190,15 @@ impl Http {
             r.get("detail")?.as_str().map(str::to_string)
         } else {
             None
+        }
+    }
+
+    /// What the node answers for `txid` (`hk_getReceipt`), as one of its three answers. A
+    /// call that fails is [`TxAnswer::Nothing`].
+    pub fn tx_answer(&self, txid: &str) -> TxAnswer {
+        match self.rpc("hk_getReceipt", json!({ "txid": txid })) {
+            Ok(v) => TxAnswer::read(&v),
+            Err(_) => TxAnswer::Nothing,
         }
     }
 
@@ -437,5 +497,74 @@ mod hr4_tests {
         assert_eq!(n, 1);
         assert_eq!(list.len(), 1);
         assert_eq!((list[0].symbol.as_str(), list[0].decimals, list[0].pool_eligible), ("OLD", 2, false));
+    }
+}
+
+#[cfg(test)]
+mod tx_answer_tests {
+    use super::TxAnswer;
+    use serde_json::json;
+
+    /// A refusal in the chain's words, as a node puts it into `not_proposed.reason`.
+    const WORDS: &str = "insufficient balance";
+
+    /// The reader tells the node's three answers apart, and a receipt of a committed block
+    /// wins over a "not proposed" beside it.
+    #[test]
+    fn the_reader_tells_a_receipt_from_not_proposed_from_nothing() {
+        assert_eq!(
+            TxAnswer::read(&json!({"result": {"found": true, "detail": "ok"}})),
+            TxAnswer::OnChain { detail: "ok".to_string() }
+        );
+        assert_eq!(
+            TxAnswer::read(&json!({"result": {"found": true, "detail": "rejected: bad nonce"}})),
+            TxAnswer::OnChain { detail: "rejected: bad nonce".to_string() }
+        );
+        assert_eq!(
+            TxAnswer::read(&json!({"result": {"found": false, "not_proposed": {"reason": WORDS, "height": 7}}})),
+            TxAnswer::NotProposed { reason: WORDS.to_string(), height: 7 }
+        );
+        assert_eq!(TxAnswer::read(&json!({"result": {"found": false}})), TxAnswer::Nothing);
+        assert_eq!(
+            TxAnswer::read(&json!({"result": {"found": true, "detail": "ok", "not_proposed": {"reason": WORDS, "height": 7}}})),
+            TxAnswer::OnChain { detail: "ok".to_string() }
+        );
+    }
+
+    /// A missing, null or malformed `not_proposed`, and any other JSON, is read as "nothing
+    /// yet" — never as a receipt, never as "not proposed", and without a panic.
+    #[test]
+    fn a_missing_null_or_malformed_not_proposed_is_read_as_nothing() {
+        for v in [
+            json!({"result": {"found": false, "not_proposed": null}}),
+            json!({"result": {"found": false, "not_proposed": "left out"}}),
+            json!({"result": {"found": false, "not_proposed": 7}}),
+            json!({"result": {"found": false, "not_proposed": []}}),
+            json!({"result": {"found": false, "not_proposed": {}}}),
+            json!({"result": {"found": false, "not_proposed": {"reason": WORDS}}}),
+            json!({"result": {"found": false, "not_proposed": {"height": 7}}}),
+            json!({"result": {"found": false, "not_proposed": {"reason": 5, "height": 7}}}),
+            json!({"result": {"found": false, "not_proposed": {"reason": WORDS, "height": "7"}}}),
+            json!({"result": {"found": false, "not_proposed": {"reason": WORDS, "height": -1}}}),
+            json!({"result": {"found": false, "not_proposed": {"reason": WORDS, "height": 1.5}}}),
+            json!({"result": {"found": false, "not_proposed": {"reason": null, "height": null}}}),
+            // no boolean `found`: nothing is read from the rest
+            json!({"result": {"not_proposed": {"reason": WORDS, "height": 7}}}),
+            json!({"result": {"found": "false", "not_proposed": {"reason": WORDS, "height": 7}}}),
+            // `found: true` without a text detail never falls through to "not proposed"
+            json!({"result": {"found": true}}),
+            json!({"result": {"found": true, "detail": 5, "not_proposed": {"reason": WORDS, "height": 7}}}),
+            json!({"result": null}),
+            json!({"result": "found"}),
+            json!({"result": [true, "ok"]}),
+            json!({"error": "txid must be 64-char hex"}),
+            json!({}),
+            json!(null),
+            json!("text"),
+            json!([1, 2, 3]),
+            json!(42),
+        ] {
+            assert_eq!(TxAnswer::read(&v), TxAnswer::Nothing, "{v}");
+        }
     }
 }

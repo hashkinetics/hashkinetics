@@ -94,15 +94,38 @@ where
     Ok(())
 }
 
-fn decode_consensus_msg<Ctx, C, R>(codec: &C, mut buf: R) -> io::Result<SignedConsensusMsg<Ctx>>
+/// Reads the length field of an encoded message and then the message itself.
+///
+/// The length field is read from the entry, so it is not taken on trust: the bytes are
+/// read as they come and never past the length the field names, and memory is taken only
+/// for bytes the entry really holds. An entry that holds fewer bytes than its length field
+/// names is an error, whatever the field says (also a length no buffer could have).
+fn read_encoded<R>(mut buf: R) -> io::Result<Vec<u8>>
+where
+    R: Read,
+{
+    let len = buf.read_u64::<BE>()?;
+
+    let mut bytes = Vec::new();
+    let held = buf.take(len).read_to_end(&mut bytes)? as u64;
+
+    if held != len {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!("the entry names a message of {len} bytes and holds {held} of them"),
+        ));
+    }
+
+    Ok(bytes)
+}
+
+fn decode_consensus_msg<Ctx, C, R>(codec: &C, buf: R) -> io::Result<SignedConsensusMsg<Ctx>>
 where
     Ctx: Context,
     C: WalCodec<Ctx>,
     R: Read,
 {
-    let len = buf.read_u64::<BE>()?;
-    let mut bytes = vec![0; len as usize];
-    buf.read_exact(&mut bytes)?;
+    let bytes = read_encoded(buf)?;
 
     codec.decode(bytes.into()).map_err(|e| {
         io::Error::new(
@@ -209,15 +232,13 @@ where
     Ok(())
 }
 
-fn decode_proposed_value<Ctx, C, R>(codec: &C, mut buf: R) -> io::Result<ProposedValue<Ctx>>
+fn decode_proposed_value<Ctx, C, R>(codec: &C, buf: R) -> io::Result<ProposedValue<Ctx>>
 where
     Ctx: Context,
     C: WalCodec<Ctx>,
     R: Read,
 {
-    let len = buf.read_u64::<BE>()?;
-    let mut bytes = vec![0; len as usize];
-    buf.read_exact(&mut bytes)?;
+    let bytes = read_encoded(buf)?;
 
     codec.decode(bytes.into()).map_err(|e| {
         io::Error::new(
