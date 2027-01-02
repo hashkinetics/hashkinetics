@@ -51,9 +51,7 @@ break are enumerated in `docs/AUDIT-SCOPE.md` and the yellowpaper — consider t
 ## Honest status
 
 **Nothing here is audited yet.** This code runs a public testnet with valueless test units (the network has no token);
-professional audits and a public bug bounty on the audit-freeze code are scheduled ahead of any
-value-bearing mainnet, and mainnet launches with value caps enforced by consensus (plan); each
-lift is published with its reason. Do not deploy this to hold real value in the meantime. The full list of open
+mainnet has not launched and has no date. Do not deploy this to hold real value in the meantime. The full list of open
 caveats lives in the README's honesty ledger — we keep it current on purpose.
 
 **The shielded pool's proofs are not zero-knowledge.** The chain verifies raw SP1 STARK proofs, and SP1's security-model documentation states that these proofs are not zero-knowledge; only SP1's Groth16 and PLONK wraps are, and the chain does not use them because pairings are not post-quantum. A proof can therefore reveal some information about the transaction it proves.
